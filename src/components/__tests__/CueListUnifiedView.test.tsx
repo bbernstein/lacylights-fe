@@ -1060,6 +1060,27 @@ describe("CueListUnifiedView", () => {
       });
     });
 
+    it("portals the cue context menu to <body>", async () => {
+      const { container } = renderWithProvider();
+
+      await waitFor(() => {
+        expect(screen.getByDisplayValue("Test Cue List")).toBeInTheDocument();
+      });
+
+      // Get a cue card (mobile view)
+      const cueCards = document.querySelectorAll(
+        '[class*="rounded-lg"][class*="border"]',
+      );
+      const firstCard = cueCards[0] as HTMLElement;
+
+      // Right-click to open context menu
+      fireEvent.contextMenu(firstCard);
+
+      const menu = await screen.findByTestId("context-menu");
+      expect(menu.parentElement).toBe(document.body);
+      expect(container.contains(menu)).toBe(false);
+    });
+
     it("handles edit cue from context menu", async () => {
       renderWithProvider();
 

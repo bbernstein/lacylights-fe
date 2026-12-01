@@ -1777,4 +1777,27 @@ describe("CueListPlayer", () => {
       expect(reconnectButton).not.toBeInTheDocument();
     });
   });
+
+  describe("cue context menu", () => {
+    it("portals the cue context menu to <body>, outside the page's z-40 stacking context", async () => {
+      const { container } = renderWithProvider(createMocks());
+
+      await waitFor(() => {
+        expect(screen.getAllByText("Mid Look")[0]).toBeInTheDocument();
+      });
+
+      // The first "Mid Look" match may be a progress label outside any cue
+      // row, so take the first match that sits inside a clickable row.
+      const row = screen
+        .getAllByText("Mid Look")
+        .map((el) => el.closest('div[class*="cursor-pointer"]'))
+        .find(Boolean) as HTMLElement | undefined;
+      expect(row).toBeDefined();
+      fireEvent.contextMenu(row!, { clientX: 50, clientY: 60 });
+
+      const menu = await screen.findByRole("menu");
+      expect(menu.parentElement).toBe(document.body);
+      expect(container.contains(menu)).toBe(false);
+    });
+  });
 });

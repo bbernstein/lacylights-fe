@@ -1,6 +1,7 @@
 'use client';
 
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { useApolloClient } from '@apollo/client';
 import {
@@ -104,6 +105,18 @@ function computeMenuPlacement(trigger: DOMRect, menuWidth: number, menuHeight: n
   };
 }
 
+/** The Export button's viewport box; the portaled menu is positioned against it. */
+type Anchor = { left: number; top: number; width: number; height: number };
+
+function anchorFrom(rect: DOMRect): Anchor {
+  return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+}
+
+/** Keep the previous anchor when nothing moved, so React can skip the re-render. */
+function sameAnchor(a: Anchor | null, b: Anchor): boolean {
+  return a !== null && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+}
+
 /** Stable key for a menu entry; the same table may appear with different scopes. */
 function itemKey(item: ExportMenuTable): string {
   return `${item.table}:${item.scopeId ?? ''}`;
@@ -145,7 +158,8 @@ const ITEM_CLASSES =
  *
  * Keyboard: opening moves focus to the first item; Arrow Up/Down, Home and
  * End move between items; Escape closes and returns focus to the button;
- * Tab closes.
+ * Tab closes and continues from the button; Shift+Tab closes and stays on
+ * the button.
  */
 export default function ExportMenuButton({
   table,
@@ -164,6 +178,7 @@ export default function ExportMenuButton({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [placement, setPlacement] = useState<MenuPlacement | null>(null);
+  const [anchor, setAnchor] = useState<Anchor | null>(null);
   const dataExportUnsupported = useDataExportUnsupported();
 
   const items: ReadonlyArray<ExportMenuTable> =
@@ -175,6 +190,15 @@ export default function ExportMenuButton({
     setOpen(false);
     setError(null);
   }, []);
+
+  const openMenu = () => {
+    const trigger = triggerRef.current;
+    if (trigger) {
+      const next = anchorFrom(trigger.getBoundingClientRect());
+      setAnchor((prev) => (sameAnchor(prev, next) ? prev : next));
+    }
+    setOpen(true);
+  };
 
   // Close on Escape (anywhere) and give focus back to the button.
   useEffect(() => {
@@ -191,7 +215,13 @@ export default function ExportMenuButton({
 
   const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'Tab') {
+      // The menu lives at the end of <body>; put focus back on the button so
+      // the browser's default Tab moves on from there, not from the menu.
       close();
+      triggerRef.current?.focus();
+      // Shift+Tab: the button is the stop before the menu, so stay on it
+      // instead of letting the default move on to the element before it.
+      if (e.shiftKey) e.preventDefault();
       return;
     }
     const menuItems = Array.from(menuRef.current?.querySelectorAll<HTMLElement>(ITEM_SELECTOR) ?? []);
@@ -237,33 +267,69 @@ export default function ExportMenuButton({
     const active = document.activeElement;
     const focusLost = !menu?.contains(active) || (active instanceof HTMLButtonElement && active.disabled);
     if (menu && focusLost) {
-      menu.querySelector<HTMLElement>(ITEM_SELECTOR)?.focus();
+      menu.querySelector<HTMLElement>(ITEM_SELECTOR)?.focus({ preventScroll: true });
     }
   }, [open, dataExportUnsupported, tableInfos]);
 
-  // Keep the open menu inside the viewport (see computeMenuPlacement). Runs
-  // before paint, again when its content changes size, and on resize /
-  // rotation. The menu is absolutely positioned under the button, so it
-  // follows the button when the page scrolls.
+  // Keep the open menu over the button and inside the viewport (see
+  // computeMenuPlacement). Runs before paint, again when its content changes
+  // size, and on resize / rotation. The menu is portaled to <body> under a
+  // fixed anchor box, so it does not follow the button for free: it
+  // re-measures on any scroll (capture phase, so scroll containers count
+  // too), except scrolls inside the height-capped menu itself, and once per
+  // animation frame while open, for layout shifts that move the button
+  // without any scroll or resize event (content or a banner appearing above
+  // it, the toolbar reflowing). update() only re-renders when something
+  // actually moved.
   useLayoutEffect(() => {
     if (!open) {
       setPlacement(null);
+      setAnchor(null);
       return;
     }
     const update = () => {
       const trigger = triggerRef.current;
       const menu = menuRef.current;
       if (!trigger || !menu) return;
-      setPlacement(computeMenuPlacement(trigger.getBoundingClientRect(), menu.offsetWidth, menu.scrollHeight));
+      // The button was hidden (e.g. the look editor's md:hidden mobile
+      // toolbar after rotating past md): close rather than float at (0,0).
+      if (typeof trigger.checkVisibility === 'function' && !trigger.checkVisibility()) {
+        close();
+        return;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const nextAnchor = anchorFrom(rect);
+      setAnchor((prev) => (sameAnchor(prev, nextAnchor) ? prev : nextAnchor));
+      const next = computeMenuPlacement(rect, menu.offsetWidth, menu.scrollHeight);
+      setPlacement((prev) =>
+        next !== null &&
+        prev !== null &&
+        prev.left === next.left &&
+        prev.up === next.up &&
+        prev.maxHeight === next.maxHeight
+          ? prev
+          : next,
+      );
+    };
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && menuRef.current?.contains(e.target)) return;
+      update();
     };
     update();
     window.addEventListener('resize', update);
     window.addEventListener('orientationchange', update);
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    let frame = requestAnimationFrame(function followLayout() {
+      update();
+      frame = requestAnimationFrame(followLayout);
+    });
     return () => {
+      cancelAnimationFrame(frame);
       window.removeEventListener('resize', update);
       window.removeEventListener('orientationchange', update);
+      document.removeEventListener('scroll', onScroll, { capture: true });
     };
-  }, [open, dataExportUnsupported, error, tableInfos]);
+  }, [open, dataExportUnsupported, error, tableInfos, close]);
 
   /** Why the item cannot be exported here, or null when it can. */
   const blockedReason = (item: ExportMenuTable): string | null => {
@@ -311,11 +377,11 @@ export default function ExportMenuButton({
   });
 
   return (
-    <div className={`relative inline-block text-left ${className}`}>
+    <div className={`inline-block text-left ${className}`}>
       <button
         ref={triggerRef}
         type="button"
-        onClick={() => (open ? close() : setOpen(true))}
+        onClick={() => (open ? close() : openMenu())}
         className={BUTTON_CLASSES[appearance]}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -331,103 +397,116 @@ export default function ExportMenuButton({
         />
       </button>
 
-      {open && (
-        <>
-          {/* Backdrop: closes the menu on outside click / tap. It and the menu
-              sit above the fixed mobile bottom navigation (z-50), so a tap on
-              the navigation only closes the menu and the menu is never drawn
-              underneath it (e.g. a phone in landscape). */}
-          <div className="fixed inset-0 z-[55]" onClick={close} aria-hidden="true" data-testid="export-menu-backdrop" />
-          <div
-            id={menuId}
-            ref={menuRef}
-            role="menu"
-            aria-label="Export options"
-            onKeyDown={handleMenuKeyDown}
-            style={
-              placement
-                ? { left: placement.left, right: 'auto', maxHeight: placement.maxHeight }
-                : undefined
-            }
-            className={`absolute right-0 ${
-              placement?.up ? 'bottom-full mb-1' : 'top-full mt-1'
-            } z-[60] min-w-[220px] max-w-[calc(100vw-2rem)] overflow-y-auto overscroll-contain bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 py-1`}
-          >
-            {dataExportUnsupported ? (
-              <p className="px-4 py-2 text-sm text-gray-600 dark:text-gray-300" role="note">
-                {DATA_EXPORT_UNSUPPORTED_MESSAGE}
-              </p>
-            ) : (
-              items.map((item, idx) => {
-                const blocked = blockedReason(item);
-                // Disabled items cannot take focus and a title is not shown on
-                // touch or read reliably, so the reason is visible text that
-                // the items reference with aria-describedby.
-                const reasonId = blocked ? `${menuId}-reason-${idx}` : undefined;
-                return (
-                  <Fragment key={itemKey(item)}>
-                    {showHeadings && (
-                      <div
-                        className={`px-4 pt-2 pb-1 text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400 ${
-                          idx > 0 ? 'border-t border-gray-200 dark:border-gray-700 mt-1' : ''
-                        }`}
-                        role="presentation"
-                      >
-                        {item.label}
-                      </div>
-                    )}
-                    {FORMAT_ITEMS.map(({ format, label, icon: Icon }) => {
-                      const key = `${itemKey(item)}:${format}`;
-                      const disabled = busyKey !== null || blocked !== null;
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          role="menuitem"
-                          disabled={disabled}
-                          title={blocked ?? undefined}
-                          aria-describedby={reasonId}
-                          aria-label={showHeadings ? `${item.label} as ${label}` : label}
-                          onClick={() => handleExport(item, format)}
-                          className={`${ITEM_CLASSES} disabled:opacity-50 disabled:cursor-not-allowed`}
-                        >
-                          <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                          <span>{busyKey === key ? 'Exporting...' : label}</span>
-                        </button>
-                      );
-                    })}
-                    {blocked && (
-                      <p id={reasonId} className="px-4 pb-2 text-xs text-gray-500 dark:text-gray-400">
-                        {blocked}
-                      </p>
-                    )}
-                  </Fragment>
-                );
-              })
-            )}
-
-            <div className="border-t border-gray-200 dark:border-gray-700 my-1" role="separator" />
-            <Link
-              href={moreHref}
-              role="menuitem"
-              onClick={() => setOpen(false)}
-              className={ITEM_CLASSES}
+      {open &&
+        createPortal(
+          <>
+            {/* Backdrop: closes the menu on outside click / tap. The backdrop
+                and menu are portaled to <body>, so their z-[55] / z-[60]
+                compete in the root stacking context. That puts them above the
+                fixed mobile bottom navigation (z-50) even on full-screen pages
+                whose root is a stacking context (cue list `fixed inset-0 z-40`,
+                look editor `fixed inset-0`): a tap on the navigation only
+                closes the menu, and the menu is never drawn underneath it. The
+                anchor box over the button is pointer-events-none so a tap on
+                the button area reaches the backdrop. */}
+            <div className="fixed inset-0 z-[55]" onClick={close} aria-hidden="true" data-testid="export-menu-backdrop" />
+            <div
+              data-testid="export-menu-anchor"
+              className="fixed z-[60] pointer-events-none"
+              style={anchor ?? undefined}
             >
-              <ArrowsUpDownIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>More import/export options…</span>
-            </Link>
-
-            {error && (
               <div
-                role="alert"
-                className="mx-2 my-1 p-2 rounded border border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-900/20 text-xs text-red-700 dark:text-red-300"
+                id={menuId}
+                ref={menuRef}
+                role="menu"
+                aria-label="Export options"
+                onKeyDown={handleMenuKeyDown}
+                style={
+                  placement
+                    ? { left: placement.left, right: 'auto', maxHeight: placement.maxHeight }
+                    : undefined
+                }
+                className={`absolute right-0 ${
+                  placement?.up ? 'bottom-full mb-1' : 'top-full mt-1'
+                } z-[60] pointer-events-auto min-w-[220px] max-w-[calc(100vw-2rem)] overflow-y-auto overscroll-contain bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 py-1`}
               >
-                {error}
+                {dataExportUnsupported ? (
+                  <p className="px-4 py-2 text-sm text-gray-600 dark:text-gray-300" role="note">
+                    {DATA_EXPORT_UNSUPPORTED_MESSAGE}
+                  </p>
+                ) : (
+                  items.map((item, idx) => {
+                    const blocked = blockedReason(item);
+                    // Disabled items cannot take focus and a title is not shown on
+                    // touch or read reliably, so the reason is visible text that
+                    // the items reference with aria-describedby.
+                    const reasonId = blocked ? `${menuId}-reason-${idx}` : undefined;
+                    return (
+                      <Fragment key={itemKey(item)}>
+                        {showHeadings && (
+                          <div
+                            className={`px-4 pt-2 pb-1 text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400 ${
+                              idx > 0 ? 'border-t border-gray-200 dark:border-gray-700 mt-1' : ''
+                            }`}
+                            role="presentation"
+                          >
+                            {item.label}
+                          </div>
+                        )}
+                        {FORMAT_ITEMS.map(({ format, label, icon: Icon }) => {
+                          const key = `${itemKey(item)}:${format}`;
+                          const disabled = busyKey !== null || blocked !== null;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              role="menuitem"
+                              disabled={disabled}
+                              title={blocked ?? undefined}
+                              aria-describedby={reasonId}
+                              aria-label={showHeadings ? `${item.label} as ${label}` : label}
+                              onClick={() => handleExport(item, format)}
+                              className={`${ITEM_CLASSES} disabled:opacity-50 disabled:cursor-not-allowed`}
+                            >
+                              <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                              <span>{busyKey === key ? 'Exporting...' : label}</span>
+                            </button>
+                          );
+                        })}
+                        {blocked && (
+                          <p id={reasonId} className="px-4 pb-2 text-xs text-gray-500 dark:text-gray-400">
+                            {blocked}
+                          </p>
+                        )}
+                      </Fragment>
+                    );
+                  })
+                )}
+
+                <div className="border-t border-gray-200 dark:border-gray-700 my-1" role="separator" />
+                <Link
+                  href={moreHref}
+                  role="menuitem"
+                  onClick={() => setOpen(false)}
+                  className={ITEM_CLASSES}
+                >
+                  <ArrowsUpDownIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>More import/export options…</span>
+                </Link>
+
+                {error && (
+                  <div
+                    role="alert"
+                    className="mx-2 my-1 p-2 rounded border border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-900/20 text-xs text-red-700 dark:text-red-300"
+                  >
+                    {error}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        </>
-      )}
+            </div>
+          </>,
+          document.body,
+        )}
     </div>
   );
 }

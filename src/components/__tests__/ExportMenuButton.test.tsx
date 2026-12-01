@@ -1,4 +1,4 @@
-import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, createEvent, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MockedProvider, type MockedResponse } from '@apollo/client/testing';
 import { InMemoryCache } from '@apollo/client';
 import { GraphQLError } from 'graphql';
@@ -668,6 +668,210 @@ describe('ExportMenuButton', () => {
       const cls = screen.getByRole('button', { name: 'Export' }).className.split(/\s+/);
       expect(cls).toEqual(expect.arrayContaining(['focus-visible:ring-2', 'focus-visible:ring-blue-500']));
       expect(cls).not.toContain('focus:ring-2');
+    });
+
+    // Mutation M2.1: render the backdrop and menu inline, without createPortal.
+    it("renders the menu and backdrop in <body>, outside the trigger's stacking context", () => {
+      render(
+        <MockedProvider mocks={[]} addTypename={false}>
+          <div className="fixed inset-0 z-40">
+            <div data-testid="header" className="z-50 isolate">
+              <ExportMenuButton table={DataExportTable.Looks} projectId="p1" />
+            </div>
+          </div>
+        </MockedProvider>,
+      );
+      openMenu();
+
+      const header = screen.getByTestId('header');
+      const backdrop = screen.getByTestId('export-menu-backdrop');
+      expect(header.contains(screen.getByRole('menu'))).toBe(false);
+      expect(header.contains(backdrop)).toBe(false);
+      expect(backdrop.parentElement).toBe(document.body);
+    });
+
+    // Mutation M2.2: drop the anchor's inline style.
+    it('anchors the menu over the button with fixed coordinates', () => {
+      setViewport(393, 659);
+      mockLayout({ left: 16, top: 219, width: 113, height: 44 }, { width: 220, height: 171 });
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+
+      const anchor = screen.getByTestId('export-menu-anchor');
+      const menu = screen.getByRole('menu');
+      expect(anchor.style.left).toBe('16px');
+      expect(anchor.style.top).toBe('219px');
+      expect(anchor.style.width).toBe('113px');
+      expect(anchor.style.height).toBe('44px');
+      expect(anchor).toHaveClass('fixed');
+      expect(anchor.contains(menu)).toBe(true);
+      // The placement relative to the button is unchanged.
+      expect(menu.style.left).toBe('-8px');
+    });
+
+    // Mutation M2.3: remove pointer-events-none from the anchor.
+    it('lets taps over the button reach the backdrop', () => {
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+      expect(screen.getByTestId('export-menu-anchor')).toHaveClass('pointer-events-none');
+      expect(screen.getByRole('menu')).toHaveClass('pointer-events-auto');
+    });
+
+    // Mutation M2.4: do not register the scroll listener.
+    it('follows the button when the page or a scroll container scrolls', () => {
+      setViewport(393, 659);
+      mockLayout({ left: 16, top: 219, width: 113, height: 44 }, { width: 220, height: 171 });
+      const { container } = renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+      const anchor = screen.getByTestId('export-menu-anchor');
+      expect(anchor.style.top).toBe('219px');
+
+      mockLayout({ left: 16, top: 180, width: 113, height: 44 }, { width: 220, height: 171 });
+      fireEvent.scroll(document);
+      expect(anchor.style.top).toBe('180px');
+
+      mockLayout({ left: 16, top: 150, width: 113, height: 44 }, { width: 220, height: 171 });
+      fireEvent.scroll(container);
+      expect(anchor.style.top).toBe('150px');
+    });
+
+    // Mutation M2.5: drop the inside-menu scroll target check.
+    it('does not re-measure when the menu itself scrolls', () => {
+      setViewport(659, 393);
+      mockLayout({ left: 281, top: 139, width: 113, height: 38 }, { width: 220, height: 280 });
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+      const rectSpy = HTMLElement.prototype.getBoundingClientRect as jest.Mock;
+      rectSpy.mockClear();
+
+      fireEvent.scroll(screen.getByRole('menu'));
+
+      expect(rectSpy).not.toHaveBeenCalled();
+    });
+
+    // Mutations M2.6 (drop the scroll removal), M2.6b (drop { capture: true }
+    // from the scroll removal) and M2.6c (drop the resize removal).
+    it('removes its scroll, resize and orientationchange listeners when closed', () => {
+      const docAdd = jest.spyOn(document, 'addEventListener');
+      const docRemove = jest.spyOn(document, 'removeEventListener');
+      const winAdd = jest.spyOn(window, 'addEventListener');
+      const winRemove = jest.spyOn(window, 'removeEventListener');
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+
+      // The layout effect re-runs when its deps change, so the last
+      // registration of each kind is the live listener.
+      const scrollHandler = docAdd.mock.calls
+        .filter(
+          ([type, , options]) =>
+            type === 'scroll' && typeof options === 'object' && options !== null && options.capture === true,
+        )
+        .at(-1)?.[1];
+      const resizeHandler = winAdd.mock.calls.filter(([type]) => type === 'resize').at(-1)?.[1];
+      const orientationHandler = winAdd.mock.calls.filter(([type]) => type === 'orientationchange').at(-1)?.[1];
+      expect(scrollHandler).toBeDefined();
+      expect(resizeHandler).toBeDefined();
+      expect(orientationHandler).toBeDefined();
+
+      docRemove.mockClear();
+      winRemove.mockClear();
+      fireEvent.click(screen.getByTestId('export-menu-backdrop'));
+
+      expect(docRemove).toHaveBeenCalledWith('scroll', scrollHandler, expect.objectContaining({ capture: true }));
+      expect(winRemove).toHaveBeenCalledWith('resize', resizeHandler);
+      expect(winRemove).toHaveBeenCalledWith('orientationchange', orientationHandler);
+    });
+
+    // Mutation M2.7: remove the checkVisibility guard.
+    it('closes when the button is hidden (look editor mobile toolbar after rotating past md)', () => {
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+      expect(screen.getByRole('menu')).toBeInTheDocument();
+
+      const original = Object.getOwnPropertyDescriptor(Element.prototype, 'checkVisibility');
+      try {
+        Object.defineProperty(Element.prototype, 'checkVisibility', {
+          configurable: true,
+          value: jest.fn(function (this: Element) {
+            return this.getAttribute('aria-label') !== 'Export';
+          }),
+        });
+        fireEvent(window, new Event('resize'));
+
+        expect(screen.queryByRole('menu')).toBeNull();
+        expect(screen.queryByTestId('export-menu-backdrop')).toBeNull();
+      } finally {
+        if (original) {
+          Object.defineProperty(Element.prototype, 'checkVisibility', original);
+        } else {
+          delete (Element.prototype as Partial<Element>).checkVisibility;
+        }
+      }
+    });
+
+    // Mutation M2.8: remove triggerRef.current?.focus() from the Tab handling.
+    it('Tab returns focus to the button so the browser moves on from there', () => {
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      const trigger = screen.getByRole('button', { name: 'Export' });
+      openMenu();
+      const menu = screen.getByRole('menu');
+
+      const ev = createEvent.keyDown(menu, { key: 'Tab' });
+      fireEvent(menu, ev);
+
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+      expect(ev.defaultPrevented).toBe(false);
+    });
+
+    // Mutation M2.9: drop preventScroll when focusing the first item.
+    it('moves focus into the menu without scrolling the page', () => {
+      const focusSpy = jest.spyOn(HTMLElement.prototype, 'focus');
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+    });
+
+    // Mutation M2.10: do not start the per-frame re-measure loop.
+    it('follows the button when the layout shifts without a scroll or resize', async () => {
+      setViewport(393, 659);
+      mockLayout({ left: 16, top: 219, width: 113, height: 44 }, { width: 220, height: 171 });
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+      const anchor = screen.getByTestId('export-menu-anchor');
+      expect(anchor.style.top).toBe('219px');
+
+      // e.g. a connection banner appears above the toolbar: no event fires.
+      mockLayout({ left: 16, top: 259, width: 113, height: 44 }, { width: 220, height: 171 });
+
+      await waitFor(() => expect(anchor.style.top).toBe('259px'));
+    });
+
+    // Mutation M2.11: drop cancelAnimationFrame from the effect cleanup.
+    it('stops the per-frame re-measure loop when closed', () => {
+      const cancelSpy = jest.spyOn(window, 'cancelAnimationFrame');
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+
+      cancelSpy.mockClear();
+      fireEvent.click(screen.getByTestId('export-menu-backdrop'));
+
+      expect(cancelSpy).toHaveBeenCalled();
+    });
+
+    // Mutation M2.12: drop the Shift+Tab preventDefault.
+    it('Shift+Tab closes the menu and stays on the button', () => {
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      const trigger = screen.getByRole('button', { name: 'Export' });
+      openMenu();
+      const menu = screen.getByRole('menu');
+
+      const ev = createEvent.keyDown(menu, { key: 'Tab', shiftKey: true });
+      fireEvent(menu, ev);
+
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+      expect(ev.defaultPrevented).toBe(true);
     });
   });
 });
