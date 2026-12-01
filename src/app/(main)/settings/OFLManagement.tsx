@@ -213,6 +213,7 @@ export default function OFLManagement() {
   const [updateInUseFixtures, setUpdateInUseFixtures] = useState(false);
   const [preferBundled, setPreferBundled] = useState(false);
   const [lastResult, setLastResult] = useState<OFLImportResult | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Subscribe to real-time progress first (must be before useQuery that depends on it)
   const { data: subscriptionData } = useSubscription<{
@@ -252,12 +253,17 @@ export default function OFLManagement() {
       refetchStatus();
       refetchUpdates();
     },
+    // With onError, Apollo resolves the mutate promise instead of rejecting,
+    // so GraphQL (e.g. "not authorized") and network errors are shown here
+    // rather than becoming silent unhandled rejections.
+    onError: (err) => setActionError(`Failed to start fixture library import: ${err.message}`),
   });
 
   const [cancelImport] = useMutation(CANCEL_OFL_IMPORT, {
     onCompleted: () => {
       refetchStatus();
     },
+    onError: (err) => setActionError(`Failed to cancel fixture library import: ${err.message}`),
   });
 
   // Refresh updates check when import completes
@@ -272,6 +278,7 @@ export default function OFLManagement() {
   }, [currentStatus?.phase, refetchUpdates]);
 
   const handleTriggerImport = async () => {
+    setActionError(null);
     setLastResult(null);
     await triggerImport({
       variables: {
@@ -285,6 +292,7 @@ export default function OFLManagement() {
   };
 
   const handleCancel = async () => {
+    setActionError(null);
     await cancelImport();
   };
 
@@ -351,6 +359,16 @@ export default function OFLManagement() {
       {/* Import progress */}
       {isImporting && currentStatus && (
         <OFLProgressBar status={currentStatus} onCancel={handleCancel} />
+      )}
+
+      {/* Trigger / cancel failure (shown whether or not an import is running) */}
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg"
+        >
+          <p className="text-sm text-red-800 dark:text-red-200">{actionError}</p>
+        </div>
       )}
 
       {/* Last result */}
