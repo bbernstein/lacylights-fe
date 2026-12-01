@@ -309,17 +309,30 @@ export default function OFLManagement() {
   // Refresh updates check when import completes. An action error raised
   // while the import ran (a trigger request that died mid-import, or a failed
   // cancel, including for an import started elsewhere) is stale once the
-  // import has ended, so it is cleared here.
+  // import has ended. On COMPLETE or CANCELLED it is cleared. On FAILED it is
+  // replaced with the server's failure: after a trigger request died
+  // mid-import there is no result block, and the progress bar (the only other
+  // place the status error is shown) unmounts, so the alert is the only sign
+  // of the outcome. With no alert showing, nothing is added.
+  const statusErrorMessage = currentStatus?.errorMessage;
   useEffect(() => {
-    if (
+    if (currentStatus?.phase === OFLImportPhase.FAILED) {
+      setActionError((previous) =>
+        previous === null
+          ? null
+          : statusErrorMessage
+            ? `Fixture library import failed: ${statusErrorMessage}`
+            : 'Fixture library import failed (the server reported no details).',
+      );
+      refetchUpdates();
+    } else if (
       currentStatus?.phase === OFLImportPhase.COMPLETE ||
-      currentStatus?.phase === OFLImportPhase.FAILED ||
       currentStatus?.phase === OFLImportPhase.CANCELLED
     ) {
       setActionError(null);
       refetchUpdates();
     }
-  }, [currentStatus?.phase, refetchUpdates]);
+  }, [currentStatus?.phase, statusErrorMessage, refetchUpdates]);
 
   const handleTriggerImport = async () => {
     setActionError(null);

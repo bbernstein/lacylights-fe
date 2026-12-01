@@ -433,6 +433,74 @@ describe('OFLManagement actions', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
   });
 
+  it.each([
+    ['the status error', 'OFL download failed: disk full', 'Fixture library import failed: OFL download failed: disk full'],
+    ['a fallback when the status has no error', null, 'Fixture library import failed (the server reported no details).'],
+  ] as const)(
+    'replaces a trigger transport error with %s when the import later fails',
+    async (_label, statusError, alertText) => {
+      const user = userEvent.setup();
+      const { rerender } = renderOFL([
+        statusMock(OFLImportPhase.IDLE, false),
+        updatesMock(),
+        // e.g. a 504 from a 120s proxy timeout while the import keeps running.
+        triggerMock({ error: new Error('Received status code 504') }),
+        statusMock(OFLImportPhase.PARSING, true), // refetched by the trigger onError
+        updatesMock(), // refetched by the terminal-phase effect
+      ]);
+
+      await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Fixture library import failed: Received status code 504',
+      );
+      expect(await screen.findByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+
+      // The import then fails on the server. Nothing else on the page shows it:
+      // there is no result block and the progress bar unmounts.
+      mockSubscription.data = {
+        oflImportProgress: {
+          ...statusData(OFLImportPhase.FAILED, false),
+          errorMessage: statusError,
+        },
+      };
+      rerender(
+        <MockedProvider mocks={[]} addTypename={false}>
+          <OFLManagement />
+        </MockedProvider>,
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument(),
+      );
+      expect(await screen.findByRole('alert')).toHaveTextContent(alertText);
+      expect(screen.getByRole('alert')).not.toHaveTextContent('504');
+    },
+  );
+
+  it('does not raise an alert for a FAILED status when no action error is showing', async () => {
+    renderOFL([
+      // An earlier import failed; this tab made no request.
+      {
+        request: { query: GET_OFL_IMPORT_STATUS },
+        result: {
+          data: {
+            oflImportStatus: {
+              ...statusData(OFLImportPhase.FAILED, false),
+              errorMessage: 'old failure',
+            },
+          },
+        },
+      },
+      updatesMock(), // initial updates check
+      updatesMock(), // refetched by the terminal-phase effect on mount
+    ]);
+
+    expect(await screen.findByRole('button', { name: 'Import/Update' })).toBeEnabled();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Check Updates' })).toBeEnabled(),
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('clears a cancel error when an import started elsewhere completes', async () => {
     const user = userEvent.setup();
     // The import is already running (another tab, another user, or before a
