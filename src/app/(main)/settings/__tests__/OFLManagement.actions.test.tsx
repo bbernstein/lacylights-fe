@@ -208,6 +208,7 @@ describe('OFLManagement actions', () => {
       statusMock(OFLImportPhase.DOWNLOADING, true),
       updatesMock(),
       cancelMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+      statusMock(OFLImportPhase.DOWNLOADING, true), // refetched by the cancel onError
     ]);
 
     await user.click(await screen.findByRole('button', { name: 'Cancel' }));
@@ -215,6 +216,29 @@ describe('OFLManagement actions', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Failed to cancel fixture library import: not authorized',
     );
+  });
+
+  it('refetches the status when the cancel request fails', async () => {
+    const user = userEvent.setup();
+    renderOFL([
+      statusMock(OFLImportPhase.DOWNLOADING, true),
+      updatesMock(),
+      // e.g. the request timed out after the server had already cancelled.
+      cancelMock({ error: new Error('Received status code 504') }),
+      statusMock(OFLImportPhase.CANCELLED, false),
+      updatesMock(), // refetched by the terminal-phase effect
+    ]);
+
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Failed to cancel fixture library import: Received status code 504',
+    );
+    // The refetched status shows the import is no longer running.
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument(),
+    );
+    expect(await screen.findByRole('button', { name: 'Import/Update' })).toBeEnabled();
   });
 
   it('clears the previous error when the next import succeeds', async () => {
@@ -267,9 +291,11 @@ describe('OFLManagement actions', () => {
       statusMock(OFLImportPhase.DOWNLOADING, true),
       updatesMock(),
       cancelMock({ result: { errors: [new GraphQLError('boom')] } }),
+      statusMock(OFLImportPhase.DOWNLOADING, true), // refetched by the cancel onError
       cancelMock({ result: { data: { cancelOFLImport: true } } }),
-      // Only the successful cancel's onCompleted refetches the status, so the
-      // progress bar going away proves the second cancel ran and succeeded.
+      // The successful cancel's onCompleted refetch is the only one that sees
+      // the import gone, so the progress bar going away proves the second
+      // cancel ran and succeeded.
       statusMock(OFLImportPhase.IDLE, false),
     ]);
 
@@ -316,6 +342,7 @@ describe('OFLManagement actions', () => {
       // synchronously); the delay keeps it in flight while Cancel fails.
       { ...triggerMock({ result: triggerResult(true, null, 3) }), delay: 1500 },
       cancelMock({ result: { errors: [new GraphQLError('cancel failed')] } }),
+      statusMock(OFLImportPhase.DOWNLOADING, true), // refetched by the cancel onError
       statusMock(OFLImportPhase.COMPLETE, false),
       updatesMock(),
       updatesMock(),

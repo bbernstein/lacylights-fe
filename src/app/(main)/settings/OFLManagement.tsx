@@ -277,10 +277,11 @@ export default function OFLManagement() {
     },
     // With onError, Apollo resolves the mutate promise instead of rejecting,
     // so GraphQL (e.g. "not authorized") and network errors are shown here
-    // rather than becoming silent unhandled rejections. The wording stays
-    // neutral: the request can also die mid-import (e.g. a 120s proxy
-    // timeout on a long import), so the import may well have started. The
-    // status refetch shows what the server actually did.
+    // rather than becoming silent unhandled rejections. The alert reports
+    // the failed request, but the request can also die mid-import (e.g. a
+    // 120s proxy timeout on a long import) while the import keeps running,
+    // so the status is refetched: the progress bar below the alert shows
+    // whether the import is still going.
     onError: (err) => {
       setActionError(`Fixture library import failed: ${err.message}`);
       refetchStatus();
@@ -291,8 +292,13 @@ export default function OFLManagement() {
     onCompleted: () => {
       refetchStatus();
     },
-    // As for the trigger: onError keeps the mutate promise from rejecting.
-    onError: (err) => setActionError(`Failed to cancel fixture library import: ${err.message}`),
+    // As for the trigger: onError keeps the mutate promise from rejecting,
+    // and the status refetch shows whether the server cancelled anyway (e.g.
+    // the request timed out after the cancel took effect).
+    onError: (err) => {
+      setActionError(`Failed to cancel fixture library import: ${err.message}`);
+      refetchStatus();
+    },
   });
 
   // Refresh updates check when import completes
