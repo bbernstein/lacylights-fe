@@ -19,14 +19,21 @@ import {
 } from '@/types';
 import ExportMenuButton from '@/components/ExportMenuButton';
 import { DataExportTable } from '@/generated/graphql';
+import { useAuth } from '@/contexts/AuthContext';
+import {
+  canManageFixtureLibrary,
+  FIXTURE_LIBRARY_ADMIN_NOTE,
+} from '@/lib/fixtureLibraryAccess';
 
 // Progress bar component
 function OFLProgressBar({
   status,
   onCancel,
+  canCancel,
 }: {
   status: OFLImportStatus;
   onCancel: () => void;
+  canCancel: boolean;
 }) {
   const phaseLabels: Record<OFLImportPhase, string> = {
     [OFLImportPhase.IDLE]: 'Idle',
@@ -57,7 +64,8 @@ function OFLProgressBar({
         </span>
         <button
           onClick={onCancel}
-          className="text-sm text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-200"
+          disabled={!canCancel}
+          className="text-sm text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-200 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           Cancel
         </button>
@@ -215,6 +223,11 @@ export default function OFLManagement() {
   const [lastResult, setLastResult] = useState<OFLImportResult | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  // Admin-only when auth is enabled (go 2d). Device-only auth is not gated:
+  // see canManageFixtureLibrary. The server is the enforcement point.
+  const { isAuthEnabled, isAdmin, isDeviceAuth } = useAuth();
+  const canManage = canManageFixtureLibrary({ isAuthEnabled, isAdmin, isDeviceAuth });
+
   // Subscribe to real-time progress first (must be before useQuery that depends on it)
   const { data: subscriptionData } = useSubscription<{
     oflImportProgress: OFLImportStatus;
@@ -348,7 +361,7 @@ export default function OFLManagement() {
           </button>
           <button
             onClick={handleTriggerImport}
-            disabled={isImporting || triggering}
+            disabled={isImporting || triggering || !canManage}
             className="px-4 py-2 text-sm bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50"
           >
             {triggering ? 'Starting...' : 'Import/Update'}
@@ -356,9 +369,13 @@ export default function OFLManagement() {
         </div>
       </div>
 
+      {!canManage && (
+        <p className="text-sm text-gray-500 dark:text-gray-400">{FIXTURE_LIBRARY_ADMIN_NOTE}</p>
+      )}
+
       {/* Import progress */}
       {isImporting && currentStatus && (
-        <OFLProgressBar status={currentStatus} onCancel={handleCancel} />
+        <OFLProgressBar status={currentStatus} onCancel={handleCancel} canCancel={canManage} />
       )}
 
       {/* Trigger / cancel failure (shown whether or not an import is running) */}

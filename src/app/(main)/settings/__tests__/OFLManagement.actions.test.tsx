@@ -10,6 +10,12 @@ import {
   CANCEL_OFL_IMPORT,
 } from '@/graphql/ofl';
 import { OFLImportPhase } from '@/types';
+import { FIXTURE_LIBRARY_ADMIN_NOTE } from '@/lib/fixtureLibraryAccess';
+
+// Mutable auth state read by the mocked useAuth. Change it with
+// Object.assign (never reassign: the jest.mock factory closes over it).
+const mockAuth = { isAuthEnabled: false, isAdmin: false, isDeviceAuth: false };
+jest.mock('@/contexts/AuthContext', () => ({ useAuth: () => mockAuth }));
 
 // Keep the real Apollo hooks (they read from MockedProvider) but stub the
 // progress subscription so no subscription mock is needed.
@@ -136,6 +142,10 @@ function renderOFL(mocks: MockedResponse[]) {
   );
 }
 
+beforeEach(() => {
+  Object.assign(mockAuth, { isAuthEnabled: false, isAdmin: false, isDeviceAuth: false });
+});
+
 describe('OFLManagement actions', () => {
   it('shows a GraphQL rejection from triggerOFLImport', async () => {
     const user = userEvent.setup();
@@ -238,5 +248,66 @@ describe('OFLManagement actions', () => {
     await screen.findByText('Import Failed');
     expect(screen.getByText('download failed')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
+describe('admin gating', () => {
+  it('auth disabled: controls enabled and no admin note', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: false, isAdmin: false, isDeviceAuth: false });
+    renderOFL([statusMock(OFLImportPhase.IDLE, false), updatesMock()]);
+
+    expect(await screen.findByRole('button', { name: 'Import/Update' })).toBeEnabled();
+    expect(screen.queryByText(FIXTURE_LIBRARY_ADMIN_NOTE)).not.toBeInTheDocument();
+  });
+
+  it('JWT admin: controls enabled and no admin note', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: true, isDeviceAuth: false });
+    renderOFL([statusMock(OFLImportPhase.IDLE, false), updatesMock()]);
+
+    expect(await screen.findByRole('button', { name: 'Import/Update' })).toBeEnabled();
+    expect(screen.queryByText(FIXTURE_LIBRARY_ADMIN_NOTE)).not.toBeInTheDocument();
+  });
+
+  it('JWT non-admin: Import/Update disabled and admin note shown', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: false, isDeviceAuth: false });
+    // IDLE status: while importing, isImporting alone would disable the button.
+    renderOFL([statusMock(OFLImportPhase.IDLE, false), updatesMock()]);
+
+    expect(await screen.findByRole('button', { name: 'Import/Update' })).toBeDisabled();
+    expect(screen.getByText(FIXTURE_LIBRARY_ADMIN_NOTE)).toBeInTheDocument();
+  });
+
+  it('JWT non-admin: progress-bar Cancel disabled', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: false, isDeviceAuth: false });
+    renderOFL([statusMock(OFLImportPhase.DOWNLOADING, true), updatesMock()]);
+
+    expect(await screen.findByRole('button', { name: 'Cancel' })).toBeDisabled();
+  });
+
+  it('JWT non-admin: Check Updates stays enabled', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: false, isDeviceAuth: false });
+    renderOFL([statusMock(OFLImportPhase.IDLE, false), updatesMock()]);
+
+    expect(await screen.findByRole('button', { name: 'Check Updates' })).toBeEnabled();
+  });
+
+  it('device-only auth is not gated and shows the server rejection', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: false, isDeviceAuth: true });
+    const user = userEvent.setup();
+    renderOFL([
+      statusMock(OFLImportPhase.IDLE, false),
+      updatesMock(),
+      triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+    ]);
+
+    const button = await screen.findByRole('button', { name: 'Import/Update' });
+    expect(button).toBeEnabled();
+    expect(screen.queryByText(FIXTURE_LIBRARY_ADMIN_NOTE)).not.toBeInTheDocument();
+
+    await user.click(button);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Failed to start fixture library import: not authorized',
+    );
   });
 });
