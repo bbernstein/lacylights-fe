@@ -12,6 +12,10 @@ jest.mock('@apollo/client', () => {
   };
 });
 
+jest.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ isAuthEnabled: false, isAdmin: false, isDeviceAuth: false }),
+}));
+
 describe('OFLManagement', () => {
   it('links to the Import / Export page', () => {
     render(<OFLManagement />);

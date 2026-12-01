@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useId } from 'react';
 import { useQuery, useMutation, useSubscription } from '@apollo/client';
 import Link from 'next/link';
 import {
@@ -19,14 +19,24 @@ import {
 } from '@/types';
 import ExportMenuButton from '@/components/ExportMenuButton';
 import { DataExportTable } from '@/generated/graphql';
+import { useAuth } from '@/contexts/AuthContext';
+import {
+  canManageFixtureLibrary,
+  FIXTURE_LIBRARY_ADMIN_NOTE,
+} from '@/lib/fixtureLibraryAccess';
 
 // Progress bar component
 function OFLProgressBar({
   status,
   onCancel,
+  canCancel,
+  adminNoteId,
 }: {
   status: OFLImportStatus;
   onCancel: () => void;
+  canCancel: boolean;
+  /** id of the visible admin note that explains a disabled Cancel. */
+  adminNoteId: string;
 }) {
   const phaseLabels: Record<OFLImportPhase, string> = {
     [OFLImportPhase.IDLE]: 'Idle',
@@ -57,7 +67,10 @@ function OFLProgressBar({
         </span>
         <button
           onClick={onCancel}
-          className="text-sm text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-200"
+          disabled={!canCancel}
+          title={canCancel ? undefined : FIXTURE_LIBRARY_ADMIN_NOTE}
+          aria-describedby={canCancel ? undefined : adminNoteId}
+          className="text-sm text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-200 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           Cancel
         </button>
@@ -213,6 +226,13 @@ export default function OFLManagement() {
   const [updateInUseFixtures, setUpdateInUseFixtures] = useState(false);
   const [preferBundled, setPreferBundled] = useState(false);
   const [lastResult, setLastResult] = useState<OFLImportResult | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  // Admin-only when auth is enabled (go 2d). Device-only auth is not gated:
+  // see canManageFixtureLibrary. The server is the enforcement point.
+  const { isAuthEnabled, isAdmin, isDeviceAuth } = useAuth();
+  const canManage = canManageFixtureLibrary({ isAuthEnabled, isAdmin, isDeviceAuth });
+  const adminNoteId = useId();
 
   // Subscribe to real-time progress first (must be before useQuery that depends on it)
   const { data: subscriptionData } = useSubscription<{
@@ -248,9 +268,27 @@ export default function OFLManagement() {
     triggerOFLImport: OFLImportResult;
   }>(TRIGGER_OFL_IMPORT, {
     onCompleted: (result) => {
+      // The trigger mutation stays pending for the whole import, so a cancel
+      // error raised meanwhile is stale once the outcome arrives. (Backstop
+      // for the terminal-phase clear in the effect below.)
+      setActionError(null);
       setLastResult(result.triggerOFLImport);
       refetchStatus();
       refetchUpdates();
+    },
+    // With onError, Apollo resolves the mutate promise instead of rejecting,
+    // so GraphQL (e.g. "not authorized") and network errors are shown here
+    // rather than becoming silent unhandled rejections. The alert reports
+    // the failed request, but the request can also die mid-import (e.g. a
+    // 120s proxy timeout on a long import) while the import keeps running,
+    // so the polled status is refetched. It drives the progress bar until the
+    // progress subscription has delivered an event (subscription data takes
+    // precedence, see currentStatus). The alert is cleared when the import
+    // reaches a terminal phase (effect below). The refetch is best effort:
+    // during an outage it fails too, and the alert already reports that.
+    onError: (err) => {
+      setActionError(`Fixture library import failed: ${err.message}`);
+      refetchStatus().catch(() => {});
     },
   });
 
@@ -258,20 +296,46 @@ export default function OFLManagement() {
     onCompleted: () => {
       refetchStatus();
     },
+    // As for the trigger: onError keeps the mutate promise from rejecting,
+    // and the best-effort polled status refetch picks up a cancel that took
+    // effect anyway (e.g. the request timed out after the server cancelled),
+    // subject to the same subscription precedence.
+    onError: (err) => {
+      setActionError(`Failed to cancel fixture library import: ${err.message}`);
+      refetchStatus().catch(() => {});
+    },
   });
 
-  // Refresh updates check when import completes
+  // Refresh updates check when import completes. An action error raised
+  // while the import ran (a trigger request that died mid-import, or a failed
+  // cancel, including for an import started elsewhere) is stale once the
+  // import has ended. On COMPLETE or CANCELLED it is cleared. On FAILED it is
+  // replaced with the server's failure: after a trigger request died
+  // mid-import there is no result block, and the progress bar (the only other
+  // place the status error is shown) unmounts, so the alert is the only sign
+  // of the outcome. With no alert showing, nothing is added.
+  const statusErrorMessage = currentStatus?.errorMessage;
   useEffect(() => {
-    if (
+    if (currentStatus?.phase === OFLImportPhase.FAILED) {
+      setActionError((previous) =>
+        previous === null
+          ? null
+          : statusErrorMessage
+            ? `Fixture library import failed: ${statusErrorMessage}`
+            : 'Fixture library import failed (the server reported no details).',
+      );
+      refetchUpdates();
+    } else if (
       currentStatus?.phase === OFLImportPhase.COMPLETE ||
-      currentStatus?.phase === OFLImportPhase.FAILED ||
       currentStatus?.phase === OFLImportPhase.CANCELLED
     ) {
+      setActionError(null);
       refetchUpdates();
     }
-  }, [currentStatus?.phase, refetchUpdates]);
+  }, [currentStatus?.phase, statusErrorMessage, refetchUpdates]);
 
   const handleTriggerImport = async () => {
+    setActionError(null);
     setLastResult(null);
     await triggerImport({
       variables: {
@@ -285,6 +349,7 @@ export default function OFLManagement() {
   };
 
   const handleCancel = async () => {
+    setActionError(null);
     await cancelImport();
   };
 
@@ -340,7 +405,8 @@ export default function OFLManagement() {
           </button>
           <button
             onClick={handleTriggerImport}
-            disabled={isImporting || triggering}
+            disabled={isImporting || triggering || !canManage}
+            aria-describedby={canManage ? undefined : adminNoteId}
             className="px-4 py-2 text-sm bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50"
           >
             {triggering ? 'Starting...' : 'Import/Update'}
@@ -348,9 +414,45 @@ export default function OFLManagement() {
         </div>
       </div>
 
+      {!canManage && (
+        <p id={adminNoteId} className="text-sm text-gray-500 dark:text-gray-400">
+          {FIXTURE_LIBRARY_ADMIN_NOTE}
+        </p>
+      )}
+
       {/* Import progress */}
       {isImporting && currentStatus && (
-        <OFLProgressBar status={currentStatus} onCancel={handleCancel} />
+        <OFLProgressBar
+          status={currentStatus}
+          onCancel={handleCancel}
+          canCancel={canManage}
+          adminNoteId={adminNoteId}
+        />
+      )}
+
+      {/* Trigger / cancel failure (shown whether or not an import is running) */}
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg"
+        >
+          <div className="flex justify-between items-start gap-2">
+            <p className="text-sm text-red-800 dark:text-red-200">{actionError}</p>
+            <button
+              onClick={() => setActionError(null)}
+              aria-label="Dismiss error"
+              className="text-red-400 hover:text-red-600 dark:hover:text-red-200"
+            >
+              <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                <path
+                  fillRule="evenodd"
+                  d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z"
+                  clipRule="evenodd"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Last result */}
@@ -445,6 +547,8 @@ export default function OFLManagement() {
                 type="checkbox"
                 checked={forceReimport}
                 onChange={(e) => setForceReimport(e.target.checked)}
+                disabled={!canManage}
+                aria-describedby={canManage ? undefined : adminNoteId}
                 className="rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500"
               />
               <span className="text-sm text-gray-700 dark:text-gray-300">
@@ -457,6 +561,8 @@ export default function OFLManagement() {
                 type="checkbox"
                 checked={updateInUseFixtures}
                 onChange={(e) => setUpdateInUseFixtures(e.target.checked)}
+                disabled={!canManage}
+                aria-describedby={canManage ? undefined : adminNoteId}
                 className="rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500"
               />
               <span className="text-sm text-gray-700 dark:text-gray-300">
@@ -469,6 +575,8 @@ export default function OFLManagement() {
                 type="checkbox"
                 checked={preferBundled}
                 onChange={(e) => setPreferBundled(e.target.checked)}
+                disabled={!canManage}
+                aria-describedby={canManage ? undefined : adminNoteId}
                 className="rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500"
               />
               <span className="text-sm text-gray-700 dark:text-gray-300">
