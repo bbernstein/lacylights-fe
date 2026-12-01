@@ -277,8 +277,14 @@ export default function OFLManagement() {
     },
     // With onError, Apollo resolves the mutate promise instead of rejecting,
     // so GraphQL (e.g. "not authorized") and network errors are shown here
-    // rather than becoming silent unhandled rejections.
-    onError: (err) => setActionError(`Failed to start fixture library import: ${err.message}`),
+    // rather than becoming silent unhandled rejections. The wording stays
+    // neutral: the request can also die mid-import (e.g. a 120s proxy
+    // timeout on a long import), so the import may well have started. The
+    // status refetch shows what the server actually did.
+    onError: (err) => {
+      setActionError(`Fixture library import failed: ${err.message}`);
+      refetchStatus();
+    },
   });
 
   const [cancelImport] = useMutation(CANCEL_OFL_IMPORT, {

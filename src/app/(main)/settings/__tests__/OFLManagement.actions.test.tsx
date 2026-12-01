@@ -156,12 +156,13 @@ describe('OFLManagement actions', () => {
       statusMock(OFLImportPhase.IDLE, false),
       updatesMock(),
       triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+      statusMock(OFLImportPhase.IDLE, false), // refetched by the trigger onError
     ]);
 
     await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Failed to start fixture library import: not authorized',
+      'Fixture library import failed: not authorized',
     );
   });
 
@@ -171,14 +172,34 @@ describe('OFLManagement actions', () => {
       statusMock(OFLImportPhase.IDLE, false),
       updatesMock(),
       triggerMock({ error: new Error('Network down') }),
+      statusMock(OFLImportPhase.IDLE, false), // refetched by the trigger onError
     ]);
 
     await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Failed to start fixture library import: Network down',
+      'Fixture library import failed: Network down',
     );
     expect(screen.getByRole('button', { name: 'Import/Update' })).toBeEnabled();
+  });
+
+  it('refetches the status when the trigger request fails mid-import', async () => {
+    const user = userEvent.setup();
+    renderOFL([
+      statusMock(OFLImportPhase.IDLE, false),
+      updatesMock(),
+      // e.g. a 504 from a 120s proxy timeout while the import keeps running.
+      triggerMock({ error: new Error('Received status code 504') }),
+      statusMock(OFLImportPhase.PARSING, true),
+    ]);
+
+    await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Fixture library import failed: Received status code 504',
+    );
+    // The refetched status shows the import is still running.
+    expect(await screen.findByRole('button', { name: 'Cancel' })).toBeInTheDocument();
   });
 
   it('shows a GraphQL rejection from cancelOFLImport', async () => {
@@ -202,6 +223,7 @@ describe('OFLManagement actions', () => {
       statusMock(OFLImportPhase.IDLE, false),
       updatesMock(),
       triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+      statusMock(OFLImportPhase.IDLE, false), // refetched by the trigger onError
       triggerMock({ result: triggerResult(true, null, 3) }),
       statusMock(OFLImportPhase.IDLE, false),
       updatesMock(),
@@ -209,7 +231,7 @@ describe('OFLManagement actions', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Failed to start fixture library import: not authorized',
+      'Fixture library import failed: not authorized',
     );
 
     await user.click(screen.getByRole('button', { name: 'Import/Update' }));
@@ -223,6 +245,7 @@ describe('OFLManagement actions', () => {
       statusMock(OFLImportPhase.IDLE, false),
       updatesMock(),
       triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+      statusMock(OFLImportPhase.IDLE, false), // refetched by the trigger onError
       // Kept in flight so the check below runs before onCompleted could clear it.
       { ...triggerMock({ result: triggerResult(true, null, 3) }), delay: 1000 },
       statusMock(OFLImportPhase.IDLE, false),
@@ -245,7 +268,9 @@ describe('OFLManagement actions', () => {
       updatesMock(),
       cancelMock({ result: { errors: [new GraphQLError('boom')] } }),
       cancelMock({ result: { data: { cancelOFLImport: true } } }),
-      statusMock(OFLImportPhase.DOWNLOADING, true),
+      // Only the successful cancel's onCompleted refetches the status, so the
+      // progress bar going away proves the second cancel ran and succeeded.
+      statusMock(OFLImportPhase.IDLE, false),
     ]);
 
     await user.click(await screen.findByRole('button', { name: 'Cancel' }));
@@ -254,7 +279,13 @@ describe('OFLManagement actions', () => {
     );
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
-    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    // Wait for the cancel mutation and its status refetch to settle, then
+    // check that no error came back.
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument(),
+    );
+    expect(await screen.findByRole('button', { name: 'Import/Update' })).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('dismisses the error alert with its close button', async () => {
@@ -263,6 +294,7 @@ describe('OFLManagement actions', () => {
       statusMock(OFLImportPhase.IDLE, false),
       updatesMock(),
       triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+      statusMock(OFLImportPhase.IDLE, false), // refetched by the trigger onError
     ]);
 
     await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
@@ -415,6 +447,7 @@ describe('admin gating', () => {
       statusMock(OFLImportPhase.IDLE, false),
       updatesMock(),
       triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+      statusMock(OFLImportPhase.IDLE, false), // refetched by the trigger onError
     ]);
 
     const button = await screen.findByRole('button', { name: 'Import/Update' });
@@ -424,7 +457,7 @@ describe('admin gating', () => {
     await user.click(button);
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Failed to start fixture library import: not authorized',
+      'Fixture library import failed: not authorized',
     );
   });
 });
