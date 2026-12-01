@@ -831,5 +831,47 @@ describe('ExportMenuButton', () => {
       openMenu();
       expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
     });
+
+    // Mutation M2.10: do not start the per-frame re-measure loop.
+    it('follows the button when the layout shifts without a scroll or resize', async () => {
+      setViewport(393, 659);
+      mockLayout({ left: 16, top: 219, width: 113, height: 44 }, { width: 220, height: 171 });
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+      const anchor = screen.getByTestId('export-menu-anchor');
+      expect(anchor.style.top).toBe('219px');
+
+      // e.g. a connection banner appears above the toolbar: no event fires.
+      mockLayout({ left: 16, top: 259, width: 113, height: 44 }, { width: 220, height: 171 });
+
+      await waitFor(() => expect(anchor.style.top).toBe('259px'));
+    });
+
+    // Mutation M2.11: drop cancelAnimationFrame from the effect cleanup.
+    it('stops the per-frame re-measure loop when closed', () => {
+      const cancelSpy = jest.spyOn(window, 'cancelAnimationFrame');
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      openMenu();
+
+      cancelSpy.mockClear();
+      fireEvent.click(screen.getByTestId('export-menu-backdrop'));
+
+      expect(cancelSpy).toHaveBeenCalled();
+    });
+
+    // Mutation M2.12: drop the Shift+Tab preventDefault.
+    it('Shift+Tab closes the menu and stays on the button', () => {
+      renderButton({ table: DataExportTable.Looks, projectId: 'p1' });
+      const trigger = screen.getByRole('button', { name: 'Export' });
+      openMenu();
+      const menu = screen.getByRole('menu');
+
+      const ev = createEvent.keyDown(menu, { key: 'Tab', shiftKey: true });
+      fireEvent(menu, ev);
+
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+      expect(ev.defaultPrevented).toBe(true);
+    });
   });
 });

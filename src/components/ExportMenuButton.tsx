@@ -158,7 +158,8 @@ const ITEM_CLASSES =
  *
  * Keyboard: opening moves focus to the first item; Arrow Up/Down, Home and
  * End move between items; Escape closes and returns focus to the button;
- * Tab closes and continues from the button.
+ * Tab closes and continues from the button; Shift+Tab closes and stays on
+ * the button.
  */
 export default function ExportMenuButton({
   table,
@@ -218,6 +219,9 @@ export default function ExportMenuButton({
       // the browser's default Tab moves on from there, not from the menu.
       close();
       triggerRef.current?.focus();
+      // Shift+Tab: the button is the stop before the menu, so stay on it
+      // instead of letting the default move on to the element before it.
+      if (e.shiftKey) e.preventDefault();
       return;
     }
     const menuItems = Array.from(menuRef.current?.querySelectorAll<HTMLElement>(ITEM_SELECTOR) ?? []);
@@ -272,7 +276,11 @@ export default function ExportMenuButton({
   // size, and on resize / rotation. The menu is portaled to <body> under a
   // fixed anchor box, so it does not follow the button for free: it
   // re-measures on any scroll (capture phase, so scroll containers count
-  // too), except scrolls inside the height-capped menu itself.
+  // too), except scrolls inside the height-capped menu itself, and once per
+  // animation frame while open, for layout shifts that move the button
+  // without any scroll or resize event (content or a banner appearing above
+  // it, the toolbar reflowing). update() only re-renders when something
+  // actually moved.
   useLayoutEffect(() => {
     if (!open) {
       setPlacement(null);
@@ -311,7 +319,12 @@ export default function ExportMenuButton({
     window.addEventListener('resize', update);
     window.addEventListener('orientationchange', update);
     document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    let frame = requestAnimationFrame(function followLayout() {
+      update();
+      frame = requestAnimationFrame(followLayout);
+    });
     return () => {
+      cancelAnimationFrame(frame);
       window.removeEventListener('resize', update);
       window.removeEventListener('orientationchange', update);
       document.removeEventListener('scroll', onScroll, { capture: true });
