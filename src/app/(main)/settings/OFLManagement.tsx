@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useId } from 'react';
 import { useQuery, useMutation, useSubscription } from '@apollo/client';
 import Link from 'next/link';
 import {
@@ -65,6 +65,7 @@ function OFLProgressBar({
         <button
           onClick={onCancel}
           disabled={!canCancel}
+          title={canCancel ? undefined : FIXTURE_LIBRARY_ADMIN_NOTE}
           className="text-sm text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-200 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           Cancel
@@ -227,6 +228,7 @@ export default function OFLManagement() {
   // see canManageFixtureLibrary. The server is the enforcement point.
   const { isAuthEnabled, isAdmin, isDeviceAuth } = useAuth();
   const canManage = canManageFixtureLibrary({ isAuthEnabled, isAdmin, isDeviceAuth });
+  const adminNoteId = useId();
 
   // Subscribe to real-time progress first (must be before useQuery that depends on it)
   const { data: subscriptionData } = useSubscription<{
@@ -279,6 +281,7 @@ export default function OFLManagement() {
     onCompleted: () => {
       refetchStatus();
     },
+    // As for the trigger: onError keeps the mutate promise from rejecting.
     onError: (err) => setActionError(`Failed to cancel fixture library import: ${err.message}`),
   });
 
@@ -365,6 +368,7 @@ export default function OFLManagement() {
           <button
             onClick={handleTriggerImport}
             disabled={isImporting || triggering || !canManage}
+            aria-describedby={canManage ? undefined : adminNoteId}
             className="px-4 py-2 text-sm bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50"
           >
             {triggering ? 'Starting...' : 'Import/Update'}
@@ -373,7 +377,9 @@ export default function OFLManagement() {
       </div>
 
       {!canManage && (
-        <p className="text-sm text-gray-500 dark:text-gray-400">{FIXTURE_LIBRARY_ADMIN_NOTE}</p>
+        <p id={adminNoteId} className="text-sm text-gray-500 dark:text-gray-400">
+          {FIXTURE_LIBRARY_ADMIN_NOTE}
+        </p>
       )}
 
       {/* Import progress */}

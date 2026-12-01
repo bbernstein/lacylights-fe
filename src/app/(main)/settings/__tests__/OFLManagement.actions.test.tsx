@@ -365,6 +365,26 @@ describe('admin gating', () => {
     expect(await screen.findByRole('button', { name: 'Cancel' })).toBeDisabled();
   });
 
+  it('JWT non-admin: disabled controls carry the admin note as their description', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: false, isDeviceAuth: false });
+    renderOFL([statusMock(OFLImportPhase.DOWNLOADING, true), updatesMock()]);
+
+    expect(await screen.findByRole('button', { name: 'Cancel' })).toHaveAccessibleDescription(
+      FIXTURE_LIBRARY_ADMIN_NOTE,
+    );
+    expect(screen.getByRole('button', { name: 'Import/Update' })).toHaveAccessibleDescription(
+      FIXTURE_LIBRARY_ADMIN_NOTE,
+    );
+  });
+
+  it('JWT admin: controls have no admin-note description', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: true, isDeviceAuth: false });
+    renderOFL([statusMock(OFLImportPhase.DOWNLOADING, true), updatesMock()]);
+
+    expect(await screen.findByRole('button', { name: 'Cancel' })).toHaveAccessibleDescription('');
+    expect(screen.getByRole('button', { name: 'Import/Update' })).toHaveAccessibleDescription('');
+  });
+
   it('JWT non-admin: Check Updates stays enabled', async () => {
     Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: false, isDeviceAuth: false });
     renderOFL([statusMock(OFLImportPhase.IDLE, false), updatesMock()]);
