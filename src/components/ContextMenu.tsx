@@ -122,6 +122,10 @@ export default function ContextMenu({
 
   // Calculate position to avoid menu going off-screen
   const [position, setPosition] = useState({ x, y });
+  // Bumped by a height-only resize, which keeps the menu open, so the
+  // off-screen clamp below re-runs against the new viewport height (e.g. the
+  // mobile URL bar reappearing over a menu clamped to the bottom edge).
+  const [heightResizeCount, setHeightResizeCount] = useState(0);
 
   // New coordinates mean a new menu instance: reset its opening time,
   // viewport width baseline and position.
@@ -235,7 +239,11 @@ export default function ContextMenu({
       onDismiss();
     };
     const handleResize = () => {
-      if (window.innerWidth !== openWidthRef.current) onDismiss();
+      if (window.innerWidth !== openWidthRef.current) {
+        onDismiss();
+        return;
+      }
+      setHeightResizeCount((count) => count + 1);
     };
     const handleOrientationChange = () => onDismiss();
 
@@ -286,7 +294,10 @@ export default function ContextMenu({
     };
   }, [dismissOnScroll]);
 
-  // Adjust position after render based on actual menu size to prevent off-screen display
+  // Adjust position after render based on actual menu size to prevent
+  // off-screen display. Re-runs on height-only resizes (heightResizeCount),
+  // always from the coordinates the menu opened at, so it moves back down
+  // when the viewport grows again.
   useEffect(() => {
     if (menuRef.current) {
       const rect = menuRef.current.getBoundingClientRect();
@@ -318,7 +329,7 @@ export default function ContextMenu({
         return { x: adjustedX, y: adjustedY };
       });
     }
-  }, [x, y]);
+  }, [x, y, heightResizeCount]);
 
   const menu = (
     <div

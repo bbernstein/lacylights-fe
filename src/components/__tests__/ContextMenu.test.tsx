@@ -899,6 +899,35 @@ describe('ContextMenu', () => {
       expect(screen.getByRole('menu')).toBeInTheDocument();
     });
 
+    it('re-clamps to the new viewport height on a height-only resize', async () => {
+      setWidth(400);
+      setHeight(700);
+      const rectSpy = jest.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+        x: 0, y: 0, top: 0, left: 0, right: 160, bottom: 120, width: 160, height: 120,
+        toJSON: () => ({}),
+      } as DOMRect);
+      try {
+        renderWithOutside({ y: 650 });
+        await nextFrame();
+        const menu = screen.getByRole('menu');
+        // Opened near the bottom: clamped to 700 - 120 - 10.
+        expect(menu.style.top).toBe('570px');
+
+        // The mobile URL bar reappears: the menu moves up to stay reachable.
+        setHeight(644);
+        fireEvent(window, new Event('resize'));
+        expect(menu.style.top).toBe('514px');
+
+        // It collapses again: back to the clamp for the full height.
+        setHeight(700);
+        fireEvent(window, new Event('resize'));
+        expect(menu.style.top).toBe('570px');
+        expect(mockOnDismiss).not.toHaveBeenCalled();
+      } finally {
+        rectSpy.mockRestore();
+      }
+    });
+
     it('dismisses when the viewport width changes', async () => {
       renderWithOutside();
       await nextFrame();
