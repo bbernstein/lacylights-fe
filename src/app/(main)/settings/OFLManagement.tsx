@@ -30,10 +30,13 @@ function OFLProgressBar({
   status,
   onCancel,
   canCancel,
+  adminNoteId,
 }: {
   status: OFLImportStatus;
   onCancel: () => void;
   canCancel: boolean;
+  /** id of the visible admin note that explains a disabled Cancel. */
+  adminNoteId: string;
 }) {
   const phaseLabels: Record<OFLImportPhase, string> = {
     [OFLImportPhase.IDLE]: 'Idle',
@@ -66,6 +69,7 @@ function OFLProgressBar({
           onClick={onCancel}
           disabled={!canCancel}
           title={canCancel ? undefined : FIXTURE_LIBRARY_ADMIN_NOTE}
+          aria-describedby={canCancel ? undefined : adminNoteId}
           className="text-sm text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-200 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           Cancel
@@ -384,7 +388,12 @@ export default function OFLManagement() {
 
       {/* Import progress */}
       {isImporting && currentStatus && (
-        <OFLProgressBar status={currentStatus} onCancel={handleCancel} canCancel={canManage} />
+        <OFLProgressBar
+          status={currentStatus}
+          onCancel={handleCancel}
+          canCancel={canManage}
+          adminNoteId={adminNoteId}
+        />
       )}
 
       {/* Trigger / cancel failure (shown whether or not an import is running) */}

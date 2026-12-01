@@ -377,6 +377,22 @@ describe('admin gating', () => {
     );
   });
 
+  it('JWT non-admin: disabled Cancel points at the visible note and keeps a hover title', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: false, isDeviceAuth: false });
+    renderOFL([statusMock(OFLImportPhase.DOWNLOADING, true), updatesMock()]);
+
+    const cancel = await screen.findByRole('button', { name: 'Cancel' });
+    const note = screen.getByText(FIXTURE_LIBRARY_ADMIN_NOTE);
+    // Same mechanism as Import/Update (the visible note), plus a mouse tooltip.
+    expect(note.id).not.toBe('');
+    expect(cancel).toHaveAttribute('aria-describedby', note.id);
+    expect(screen.getByRole('button', { name: 'Import/Update' })).toHaveAttribute(
+      'aria-describedby',
+      note.id,
+    );
+    expect(cancel).toHaveAttribute('title', FIXTURE_LIBRARY_ADMIN_NOTE);
+  });
+
   it('JWT admin: controls have no admin-note description', async () => {
     Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: true, isDeviceAuth: false });
     renderOFL([statusMock(OFLImportPhase.DOWNLOADING, true), updatesMock()]);
