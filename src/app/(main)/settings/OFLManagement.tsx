@@ -534,6 +534,8 @@ export default function OFLManagement() {
                 type="checkbox"
                 checked={forceReimport}
                 onChange={(e) => setForceReimport(e.target.checked)}
+                disabled={!canManage}
+                aria-describedby={canManage ? undefined : adminNoteId}
                 className="rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500"
               />
               <span className="text-sm text-gray-700 dark:text-gray-300">
@@ -546,6 +548,8 @@ export default function OFLManagement() {
                 type="checkbox"
                 checked={updateInUseFixtures}
                 onChange={(e) => setUpdateInUseFixtures(e.target.checked)}
+                disabled={!canManage}
+                aria-describedby={canManage ? undefined : adminNoteId}
                 className="rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500"
               />
               <span className="text-sm text-gray-700 dark:text-gray-300">
@@ -558,6 +562,8 @@ export default function OFLManagement() {
                 type="checkbox"
                 checked={preferBundled}
                 onChange={(e) => setPreferBundled(e.target.checked)}
+                disabled={!canManage}
+                aria-describedby={canManage ? undefined : adminNoteId}
                 className="rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500"
               />
               <span className="text-sm text-gray-700 dark:text-gray-300">

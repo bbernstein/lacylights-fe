@@ -486,6 +486,30 @@ describe('OFLManagement actions', () => {
     },
   );
 
+  it('keeps a trigger rejection when an earlier import left the status COMPLETE', async () => {
+    const user = userEvent.setup();
+    renderOFL([
+      // The previous import finished: the server status stays COMPLETE.
+      statusMock(OFLImportPhase.COMPLETE, false),
+      updatesMock(), // initial updates check
+      updatesMock(), // refetched by the terminal-phase effect on mount
+      triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+      statusMock(OFLImportPhase.COMPLETE, false), // refetched by the trigger onError
+    ]);
+
+    await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
+
+    // The phase did not change, so the terminal-phase clear must not hide the
+    // rejection of this new attempt.
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Fixture library import failed: not authorized',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Fixture library import failed: not authorized',
+    );
+  });
+
   it('keeps the Import Failed result block for a success:false envelope', async () => {
     const user = userEvent.setup();
     renderOFL([
@@ -571,6 +595,36 @@ describe('admin gating', () => {
 
     expect(await screen.findByRole('button', { name: 'Cancel' })).toHaveAccessibleDescription('');
     expect(screen.getByRole('button', { name: 'Import/Update' })).toHaveAccessibleDescription('');
+  });
+
+  it('JWT non-admin: import options are disabled and described by the admin note', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: false, isDeviceAuth: false });
+    const user = userEvent.setup();
+    renderOFL([statusMock(OFLImportPhase.IDLE, false), updatesMock()]);
+
+    await user.click(await screen.findByRole('button', { name: 'Import Options' }));
+
+    const options = screen.getAllByRole('checkbox');
+    expect(options).toHaveLength(3);
+    for (const option of options) {
+      expect(option).toBeDisabled();
+      expect(option).toHaveAccessibleDescription(FIXTURE_LIBRARY_ADMIN_NOTE);
+    }
+  });
+
+  it('JWT admin: import options are enabled with no admin-note description', async () => {
+    Object.assign(mockAuth, { isAuthEnabled: true, isAdmin: true, isDeviceAuth: false });
+    const user = userEvent.setup();
+    renderOFL([statusMock(OFLImportPhase.IDLE, false), updatesMock()]);
+
+    await user.click(await screen.findByRole('button', { name: 'Import Options' }));
+
+    const options = screen.getAllByRole('checkbox');
+    expect(options).toHaveLength(3);
+    for (const option of options) {
+      expect(option).toBeEnabled();
+      expect(option).toHaveAccessibleDescription('');
+    }
   });
 
   it('JWT non-admin: Check Updates stays enabled', async () => {
