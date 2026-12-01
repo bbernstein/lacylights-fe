@@ -496,6 +496,19 @@ describe('ContextMenu', () => {
   });
 
   describe('touch and pointer input', () => {
+    const originalInnerWidth = window.innerWidth;
+    const originalInnerHeight = window.innerHeight;
+
+    const setWidth = (w: number) =>
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: w });
+    const setHeight = (h: number) =>
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: h });
+
+    afterEach(() => {
+      setWidth(originalInnerWidth);
+      setHeight(originalInnerHeight);
+    });
+
     const nextFrame = () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
 
     const renderWithOutside = (props: Partial<React.ComponentProps<typeof ContextMenu>> = {}) =>
@@ -875,15 +888,34 @@ describe('ContextMenu', () => {
       expect(mockOnDismiss).not.toHaveBeenCalled();
     });
 
-    it('dismisses when the viewport is resized or rotated', async () => {
+    it('stays open when only the viewport height changes (mobile URL bar / keyboard)', async () => {
       renderWithOutside();
       await nextFrame();
 
+      setHeight(window.innerHeight - 56);
       fireEvent(window, new Event('resize'));
+
+      expect(mockOnDismiss).not.toHaveBeenCalled();
+      expect(screen.getByRole('menu')).toBeInTheDocument();
+    });
+
+    it('dismisses when the viewport width changes', async () => {
+      renderWithOutside();
+      await nextFrame();
+
+      setWidth(window.innerWidth + 100);
+      fireEvent(window, new Event('resize'));
+
       expect(mockOnDismiss).toHaveBeenCalledTimes(1);
+    });
+
+    it('dismisses on orientationchange even before the width changes', async () => {
+      renderWithOutside();
+      await nextFrame();
 
       fireEvent(window, new Event('orientationchange'));
-      expect(mockOnDismiss).toHaveBeenCalledTimes(2);
+
+      expect(mockOnDismiss).toHaveBeenCalledTimes(1);
     });
 
     it('stops listening for scroll and resize after unmounting', async () => {
@@ -892,9 +924,40 @@ describe('ContextMenu', () => {
       unmount();
 
       fireEvent.scroll(document);
+      setWidth(window.innerWidth + 100);
       fireEvent(window, new Event('resize'));
 
       expect(mockOnDismiss).not.toHaveBeenCalled();
+    });
+
+    it('stops listening for orientationchange after unmounting', async () => {
+      const { unmount } = renderWithOutside();
+      await nextFrame();
+      unmount();
+
+      fireEvent(window, new Event('orientationchange'));
+
+      expect(mockOnDismiss).not.toHaveBeenCalled();
+    });
+
+    it('compares widths against the width when this menu opened', async () => {
+      setWidth(1024);
+      const { rerender } = render(
+        <ContextMenu x={100} y={100} options={defaultOptions} onDismiss={mockOnDismiss} />,
+      );
+      await nextFrame();
+
+      // New coordinates open a new menu instance, so the baseline resets to 800.
+      setWidth(800);
+      rerender(<ContextMenu x={120} y={130} options={defaultOptions} onDismiss={mockOnDismiss} />);
+
+      setHeight(window.innerHeight - 56);
+      fireEvent(window, new Event('resize'));
+      expect(mockOnDismiss).not.toHaveBeenCalled();
+
+      setWidth(700);
+      fireEvent(window, new Event('resize'));
+      expect(mockOnDismiss).toHaveBeenCalledTimes(1);
     });
 
     it('does not scroll the page when moving focus into the menu', () => {

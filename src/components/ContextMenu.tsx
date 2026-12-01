@@ -78,10 +78,13 @@ const isEmulatedMouseDown = (e: Event) =>
 
 /**
  * A context menu component that appears at a specific position.
- * Dismisses when clicking or tapping outside, pressing Escape, or resizing /
- * rotating the viewport (it is fixed at the coordinates it opened at, so it
- * would otherwise drift away from the element it belongs to), and, with
- * `dismissOnScroll`, when anything behind it scrolls.
+ * Dismisses when clicking or tapping outside, pressing Escape, rotating the
+ * viewport or changing its width (it is fixed at the coordinates it opened
+ * at, so it would otherwise drift away from the element it belongs to), and,
+ * with `dismissOnScroll`, when anything behind it scrolls. Height-only
+ * resizes from mobile browser chrome (URL bar, on-screen keyboard) keep it
+ * open: the row it belongs to does not move sideways, and closing would let a
+ * tap meant for an item land on the row underneath.
  *
  * Keyboard: Arrow Up/Down, Home and End move between enabled items; Escape
  * and Tab dismiss the menu. Key presses handled inside the menu don't
@@ -103,6 +106,9 @@ export default function ContextMenu({
   // (see eventClockNow), set on mount. Presses stamped earlier began before
   // the menu existed.
   const openedAtRef = useRef(0);
+  // The viewport width when this menu instance opened. A resize that keeps
+  // it (mobile URL bar / keyboard changing only the height) doesn't dismiss.
+  const openWidthRef = useRef(0);
   // An outside press dismisses once: the pointerdown, mousedown and
   // touchstart of one press must not call onDismiss more than once. Cleared
   // when the press ends.
@@ -117,10 +123,11 @@ export default function ContextMenu({
   // Calculate position to avoid menu going off-screen
   const [position, setPosition] = useState({ x, y });
 
-  // New coordinates mean a new menu instance: reset its opening time and
-  // position.
+  // New coordinates mean a new menu instance: reset its opening time,
+  // viewport width baseline and position.
   useEffect(() => {
     openedAtRef.current = eventClockNow();
+    openWidthRef.current = window.innerWidth;
     dismissedByPressRef.current = false;
     setPosition({ x, y });
   }, [x, y]);
@@ -217,14 +224,20 @@ export default function ContextMenu({
     };
 
     // Scrolling anything behind the menu (the page or a list it was opened
-    // from; opt-in, see dismissOnScroll) or resizing / rotating the viewport
-    // would leave the fixed menu floating away from its row, so close it.
+    // from; opt-in, see dismissOnScroll), rotating the viewport or changing
+    // its width would leave the fixed menu floating away from its row, so
+    // close it. Height-only resizes from mobile browser chrome (URL bar,
+    // on-screen keyboard) keep it open: the row doesn't move sideways, and
+    // closing would let a tap meant for an item land on the row underneath.
     const handleScroll = (e: Event) => {
       const target = e.target;
       if (target instanceof Node && menuRef.current?.contains(target)) return;
       onDismiss();
     };
-    const handleResize = () => onDismiss();
+    const handleResize = () => {
+      if (window.innerWidth !== openWidthRef.current) onDismiss();
+    };
+    const handleOrientationChange = () => onDismiss();
 
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -254,7 +267,7 @@ export default function ContextMenu({
         document.addEventListener("scroll", handleScroll, { capture: true, passive: true });
       }
       window.addEventListener("resize", handleResize);
-      window.addEventListener("orientationchange", handleResize);
+      window.addEventListener("orientationchange", handleOrientationChange);
     });
 
     return () => {
@@ -269,7 +282,7 @@ export default function ContextMenu({
       document.removeEventListener("keydown", handleEscape);
       document.removeEventListener("scroll", handleScroll, { capture: true });
       window.removeEventListener("resize", handleResize);
-      window.removeEventListener("orientationchange", handleResize);
+      window.removeEventListener("orientationchange", handleOrientationChange);
     };
   }, [dismissOnScroll]);
 
