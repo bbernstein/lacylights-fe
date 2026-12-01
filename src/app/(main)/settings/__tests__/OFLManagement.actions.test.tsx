@@ -18,12 +18,14 @@ const mockAuth = { isAuthEnabled: false, isAdmin: false, isDeviceAuth: false };
 jest.mock('@/contexts/AuthContext', () => ({ useAuth: () => mockAuth }));
 
 // Keep the real Apollo hooks (they read from MockedProvider) but stub the
-// progress subscription so no subscription mock is needed.
+// progress subscription so no subscription mock is needed. A test can push a
+// progress status by setting mockSubscription.data and re-rendering.
+const mockSubscription: { data: unknown } = { data: undefined };
 jest.mock('@apollo/client', () => {
   const actual = jest.requireActual('@apollo/client');
   return {
     ...actual,
-    useSubscription: () => ({ data: undefined }),
+    useSubscription: () => ({ data: mockSubscription.data }),
   };
 });
 
@@ -39,31 +41,31 @@ const TRIGGER_VARIABLES = {
 // Every object reached through a GraphQL fragment needs an explicit
 // __typename: with addTypename={false} Apollo otherwise drops the fragment
 // fields from the cache and the status reads back as {}.
+function statusData(phase: OFLImportPhase, isImporting: boolean) {
+  return {
+    __typename: 'OFLImportStatus',
+    isImporting,
+    phase,
+    currentManufacturer: null,
+    currentFixture: null,
+    totalFixtures: 0,
+    importedCount: 0,
+    failedCount: 0,
+    skippedCount: 0,
+    percentComplete: 0,
+    startedAt: null,
+    completedAt: null,
+    estimatedSecondsRemaining: null,
+    errorMessage: null,
+    oflVersion: null,
+    usingBundledData: false,
+  };
+}
+
 function statusMock(phase: OFLImportPhase, isImporting: boolean): MockedResponse {
   return {
     request: { query: GET_OFL_IMPORT_STATUS },
-    result: {
-      data: {
-        oflImportStatus: {
-          __typename: 'OFLImportStatus',
-          isImporting,
-          phase,
-          currentManufacturer: null,
-          currentFixture: null,
-          totalFixtures: 0,
-          importedCount: 0,
-          failedCount: 0,
-          skippedCount: 0,
-          percentComplete: 0,
-          startedAt: null,
-          completedAt: null,
-          estimatedSecondsRemaining: null,
-          errorMessage: null,
-          oflVersion: null,
-          usingBundledData: false,
-        },
-      },
-    },
+    result: { data: { oflImportStatus: statusData(phase, isImporting) } },
   };
 }
 
@@ -144,6 +146,7 @@ function renderOFL(mocks: MockedResponse[]) {
 
 beforeEach(() => {
   Object.assign(mockAuth, { isAuthEnabled: false, isAdmin: false, isDeviceAuth: false });
+  mockSubscription.data = undefined;
 });
 
 describe('OFLManagement actions', () => {
@@ -214,6 +217,27 @@ describe('OFLManagement actions', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
+  it('clears the previous error as soon as the next import is attempted', async () => {
+    const user = userEvent.setup();
+    renderOFL([
+      statusMock(OFLImportPhase.IDLE, false),
+      updatesMock(),
+      triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+      // Kept in flight so the check below runs before onCompleted could clear it.
+      { ...triggerMock({ result: triggerResult(true, null, 3) }), delay: 1000 },
+      statusMock(OFLImportPhase.IDLE, false),
+      updatesMock(),
+    ]);
+
+    await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
+    await screen.findByRole('alert');
+
+    await user.click(screen.getByRole('button', { name: 'Import/Update' }));
+    expect(screen.getByRole('button', { name: 'Starting...' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await screen.findByText('Import Completed', {}, { timeout: 3000 });
+  });
+
   it('clears the previous error when the next cancel succeeds', async () => {
     const user = userEvent.setup();
     renderOFL([
@@ -231,6 +255,63 @@ describe('OFLManagement actions', () => {
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+  });
+
+  it('dismisses the error alert with its close button', async () => {
+    const user = userEvent.setup();
+    renderOFL([
+      statusMock(OFLImportPhase.IDLE, false),
+      updatesMock(),
+      triggerMock({ result: { errors: [new GraphQLError('not authorized')] } }),
+    ]);
+
+    await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
+    await screen.findByRole('alert');
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss error' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('clears a stale cancel error when the running import completes', async () => {
+    const user = userEvent.setup();
+    const progress = (phase: OFLImportPhase, isImporting: boolean) => ({
+      oflImportProgress: statusData(phase, isImporting),
+    });
+    const { rerender } = renderOFL([
+      statusMock(OFLImportPhase.IDLE, false),
+      updatesMock(),
+      // The trigger mutation stays pending for the whole import (go runs it
+      // synchronously); the delay keeps it in flight while Cancel fails.
+      { ...triggerMock({ result: triggerResult(true, null, 3) }), delay: 1500 },
+      cancelMock({ result: { errors: [new GraphQLError('cancel failed')] } }),
+      statusMock(OFLImportPhase.COMPLETE, false),
+      updatesMock(),
+      updatesMock(),
+    ]);
+    // MockedProvider builds its client once, so this re-render keeps the
+    // original client and mocks; it only makes the stubbed subscription re-read.
+    const rerenderOFL = () =>
+      rerender(
+        <MockedProvider mocks={[]} addTypename={false}>
+          <OFLManagement />
+        </MockedProvider>,
+      );
+
+    await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
+
+    // The import starts: progress arrives over the subscription.
+    mockSubscription.data = progress(OFLImportPhase.DOWNLOADING, true);
+    rerenderOFL();
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Failed to cancel fixture library import: cancel failed',
+    );
+
+    // The import finishes anyway and the pending trigger resolves.
+    mockSubscription.data = progress(OFLImportPhase.COMPLETE, false);
+    rerenderOFL();
+    expect(await screen.findByText('Import Completed', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('keeps the Import Failed result block for a success:false envelope', async () => {

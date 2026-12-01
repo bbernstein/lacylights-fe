@@ -262,6 +262,9 @@ export default function OFLManagement() {
     triggerOFLImport: OFLImportResult;
   }>(TRIGGER_OFL_IMPORT, {
     onCompleted: (result) => {
+      // The trigger mutation stays pending for the whole import, so a cancel
+      // error raised meanwhile is stale once the outcome arrives.
+      setActionError(null);
       setLastResult(result.triggerOFLImport);
       refetchStatus();
       refetchUpdates();
@@ -384,7 +387,22 @@ export default function OFLManagement() {
           role="alert"
           className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg"
         >
-          <p className="text-sm text-red-800 dark:text-red-200">{actionError}</p>
+          <div className="flex justify-between items-start gap-2">
+            <p className="text-sm text-red-800 dark:text-red-200">{actionError}</p>
+            <button
+              onClick={() => setActionError(null)}
+              aria-label="Dismiss error"
+              className="text-red-400 hover:text-red-600 dark:hover:text-red-200"
+            >
+              <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                <path
+                  fillRule="evenodd"
+                  d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z"
+                  clipRule="evenodd"
+                />
+              </svg>
+            </button>
+          </div>
         </div>
       )}
 
