@@ -269,7 +269,8 @@ export default function OFLManagement() {
   }>(TRIGGER_OFL_IMPORT, {
     onCompleted: (result) => {
       // The trigger mutation stays pending for the whole import, so a cancel
-      // error raised meanwhile is stale once the outcome arrives.
+      // error raised meanwhile is stale once the outcome arrives. (Backstop
+      // for the terminal-phase clear in the effect below.)
       setActionError(null);
       setLastResult(result.triggerOFLImport);
       refetchStatus();
@@ -280,11 +281,14 @@ export default function OFLManagement() {
     // rather than becoming silent unhandled rejections. The alert reports
     // the failed request, but the request can also die mid-import (e.g. a
     // 120s proxy timeout on a long import) while the import keeps running,
-    // so the status is refetched: the progress bar below the alert shows
-    // whether the import is still going.
+    // so the polled status is refetched. It drives the progress bar until the
+    // progress subscription has delivered an event (subscription data takes
+    // precedence, see currentStatus). The alert is cleared when the import
+    // reaches a terminal phase (effect below). The refetch is best effort:
+    // during an outage it fails too, and the alert already reports that.
     onError: (err) => {
       setActionError(`Fixture library import failed: ${err.message}`);
-      refetchStatus();
+      refetchStatus().catch(() => {});
     },
   });
 
@@ -293,21 +297,26 @@ export default function OFLManagement() {
       refetchStatus();
     },
     // As for the trigger: onError keeps the mutate promise from rejecting,
-    // and the status refetch shows whether the server cancelled anyway (e.g.
-    // the request timed out after the cancel took effect).
+    // and the best-effort polled status refetch picks up a cancel that took
+    // effect anyway (e.g. the request timed out after the server cancelled),
+    // subject to the same subscription precedence.
     onError: (err) => {
       setActionError(`Failed to cancel fixture library import: ${err.message}`);
-      refetchStatus();
+      refetchStatus().catch(() => {});
     },
   });
 
-  // Refresh updates check when import completes
+  // Refresh updates check when import completes. An action error raised
+  // while the import ran (a trigger request that died mid-import, or a failed
+  // cancel, including for an import started elsewhere) is stale once the
+  // import has ended, so it is cleared here.
   useEffect(() => {
     if (
       currentStatus?.phase === OFLImportPhase.COMPLETE ||
       currentStatus?.phase === OFLImportPhase.FAILED ||
       currentStatus?.phase === OFLImportPhase.CANCELLED
     ) {
+      setActionError(null);
       refetchUpdates();
     }
   }, [currentStatus?.phase, refetchUpdates]);

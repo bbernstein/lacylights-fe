@@ -21,11 +21,43 @@ jest.mock('@/contexts/AuthContext', () => ({ useAuth: () => mockAuth }));
 // progress subscription so no subscription mock is needed. A test can push a
 // progress status by setting mockSubscription.data and re-rendering.
 const mockSubscription: { data: unknown } = { data: undefined };
+// When enabled, the status query's refetch promise is wrapped to count
+// rejections the component leaves unhandled (jest's sandboxed `process` never
+// sees real unhandledRejection events, so they can't be observed directly).
+const mockStatusRefetch = { track: false, unhandledRejections: 0 };
 jest.mock('@apollo/client', () => {
   const actual = jest.requireActual('@apollo/client');
   return {
     ...actual,
     useSubscription: () => ({ data: mockSubscription.data }),
+    useQuery: (...args: Parameters<typeof actual.useQuery>) => {
+      const result = actual.useQuery(...args);
+      const query = args[0] as { definitions?: { name?: { value?: string } }[] };
+      const isStatusQuery = query.definitions?.some(
+        (d) => d.name?.value === 'GetOFLImportStatus',
+      );
+      if (!mockStatusRefetch.track || !isStatusQuery) return result;
+      return {
+        ...result,
+        refetch: (...refetchArgs: unknown[]) => {
+          const promise: Promise<unknown> = result.refetch(...refetchArgs);
+          let handled = false;
+          promise.then(undefined, () => {
+            if (!handled) mockStatusRefetch.unhandledRejections += 1;
+          });
+          return {
+            then: (onFulfilled?: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) => {
+              if (onRejected) handled = true;
+              return promise.then(onFulfilled, onRejected);
+            },
+            catch: (onRejected: (e: unknown) => unknown) => {
+              handled = true;
+              return promise.catch(onRejected);
+            },
+          };
+        },
+      };
+    },
   };
 });
 
@@ -147,6 +179,7 @@ function renderOFL(mocks: MockedResponse[]) {
 beforeEach(() => {
   Object.assign(mockAuth, { isAuthEnabled: false, isAdmin: false, isDeviceAuth: false });
   mockSubscription.data = undefined;
+  Object.assign(mockStatusRefetch, { track: false, unhandledRejections: 0 });
 });
 
 describe('OFLManagement actions', () => {
@@ -372,6 +405,86 @@ describe('OFLManagement actions', () => {
     expect(await screen.findByText('Import Completed', {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('clears a trigger transport error when the import later completes', async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderOFL([
+      statusMock(OFLImportPhase.IDLE, false),
+      updatesMock(),
+      // e.g. a 504 from a 120s proxy timeout while the import keeps running.
+      triggerMock({ error: new Error('Received status code 504') }),
+      statusMock(OFLImportPhase.PARSING, true), // refetched by the trigger onError
+      updatesMock(), // refetched by the terminal-phase effect
+    ]);
+
+    await user.click(await screen.findByRole('button', { name: 'Import/Update' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Fixture library import failed: Received status code 504',
+    );
+    expect(await screen.findByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+
+    // The import finishes anyway; there is no pending trigger to clear the alert.
+    mockSubscription.data = { oflImportProgress: statusData(OFLImportPhase.COMPLETE, false) };
+    rerender(
+      <MockedProvider mocks={[]} addTypename={false}>
+        <OFLManagement />
+      </MockedProvider>,
+    );
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+  });
+
+  it('clears a cancel error when an import started elsewhere completes', async () => {
+    const user = userEvent.setup();
+    // The import is already running (another tab, another user, or before a
+    // reload), so this tab has no pending trigger.
+    const { rerender } = renderOFL([
+      statusMock(OFLImportPhase.DOWNLOADING, true),
+      updatesMock(),
+      cancelMock({ result: { errors: [new GraphQLError('cancel failed')] } }),
+      statusMock(OFLImportPhase.DOWNLOADING, true), // refetched by the cancel onError
+      updatesMock(), // refetched by the terminal-phase effect
+    ]);
+
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Failed to cancel fixture library import: cancel failed',
+    );
+
+    mockSubscription.data = { oflImportProgress: statusData(OFLImportPhase.COMPLETE, false) };
+    rerender(
+      <MockedProvider mocks={[]} addTypename={false}>
+        <OFLManagement />
+      </MockedProvider>,
+    );
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+  });
+
+  it.each([
+    ['trigger', 'Import/Update', OFLImportPhase.IDLE, false, 'Fixture library import failed: Network down'],
+    ['cancel', 'Cancel', OFLImportPhase.DOWNLOADING, true, 'Failed to cancel fixture library import: Network down'],
+  ] as const)(
+    'handles a failed status refetch after a failed %s (no unhandled rejection)',
+    async (action, buttonName, phase, isImporting, alertText) => {
+      mockStatusRefetch.track = true;
+      const user = userEvent.setup();
+      renderOFL([
+        statusMock(phase, isImporting),
+        updatesMock(),
+        action === 'trigger'
+          ? triggerMock({ error: new Error('Network down') })
+          : cancelMock({ error: new Error('Network down') }),
+        // The outage also fails the status refetch from onError.
+        { request: { query: GET_OFL_IMPORT_STATUS }, error: new Error('Network down') },
+      ]);
+
+      await user.click(await screen.findByRole('button', { name: buttonName }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(alertText);
+      // Let the failed refetch settle.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(mockStatusRefetch.unhandledRejections).toBe(0);
+      expect(screen.getByRole('alert')).toHaveTextContent(alertText);
+    },
+  );
 
   it('keeps the Import Failed result block for a success:false envelope', async () => {
     const user = userEvent.setup();
