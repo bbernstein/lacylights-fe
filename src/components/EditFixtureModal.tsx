@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useLazyQuery, useMutation, useQuery } from '@apollo/client';
 import { GET_MANUFACTURERS, UPDATE_FIXTURE_INSTANCE, DELETE_FIXTURE_INSTANCE, GET_PROJECT_FIXTURES } from '@/graphql/fixtures';
 import { FixtureInstance } from '@/types';
@@ -9,7 +9,13 @@ import BottomSheet from './BottomSheet';
 import { useIsMobile } from '@/hooks/useMediaQuery';
 import { useFixtureModels, FixtureModelOption } from '@/hooks/useFixtureModels';
 import { useFixtureSourcePrecedence } from '@/hooks/useFixtureSourcePrecedence';
-import { findCurrentMode } from '@/lib/fixtureFootprint';
+import {
+  findCurrentMode,
+  findNextAvailableChannel,
+  findOverlappingFixture,
+  patchedFootprint,
+  PatchedFixture,
+} from '@/lib/fixtureFootprint';
 import { hasDuplicateModels, sortDefinitionsByPrecedence } from '@/lib/fixtureSources';
 import ModelOptionLabel, { SelectedModelSource } from './ModelOptionLabel';
 
@@ -18,9 +24,11 @@ interface EditFixtureModalProps {
   onClose: () => void;
   fixture: FixtureInstance | null;
   onFixtureUpdated: () => void;
+  /** The fixture's project. Falls back to `fixture.project`, which not every query returns. */
+  projectId?: string;
 }
 
-export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUpdated }: EditFixtureModalProps) {
+export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUpdated, projectId }: EditFixtureModalProps) {
   const isMobile = useIsMobile();
   const [manufacturer, setManufacturer] = useState('');
   const [model, setModel] = useState('');
@@ -39,12 +47,19 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
   const [manufacturers, setManufacturers] = useState<string[]>([]);
 
   // Get existing fixtures for overlap validation
+  const effectiveProjectId = projectId ?? fixture?.project?.id;
   const { data: fixturesData } = useQuery(GET_PROJECT_FIXTURES, {
-    variables: { projectId: fixture?.project?.id },
-    skip: !fixture?.project?.id,
+    variables: { projectId: effectiveProjectId },
+    skip: !fixture || !effectiveProjectId,
   });
 
-  const existingFixtures = (fixturesData?.project?.fixtures || []).filter((f: { id: string }) => f.id !== fixture?.id);
+  const existingFixtures = useMemo<PatchedFixture[]>(
+    () =>
+      (fixturesData?.project?.fixtures ?? []).filter(
+        (existing: PatchedFixture) => existing.id !== fixture?.id,
+      ),
+    [fixturesData, fixture?.id],
+  );
 
   const [getManufacturers, { loading: loadingManufacturers }] = useLazyQuery(GET_MANUFACTURERS, {
     onCompleted: (data) => {
@@ -163,68 +178,19 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     setPickedModeId(modeId === (currentMode?.id ?? '') ? null : modeId);
   };
 
-  // Get channel count for the selected mode
-  const getSelectedModeChannelCount = useCallback(() => {
-    if (!selectedModelData || !selectedModeId) return 1;
-    const mode = selectedModelData.modes.find((m) => m.id === selectedModeId);
-    return mode?.channelCount || 1;
-  }, [selectedModelData, selectedModeId]);
-
-  // Check if a channel range overlaps with existing fixtures
-  const checkChannelOverlap = (univ: number, start: number) => {
-    const channelCount = getSelectedModeChannelCount();
-    const end = start + channelCount - 1;
-
-    for (const existingFixture of existingFixtures) {
-      if (existingFixture.universe === univ) {
-        const fixtureChannelCount = existingFixture.mode?.channelCount || 1;
-        const fixtureEnd = existingFixture.startChannel + fixtureChannelCount - 1;
-        
-        // Check if ranges overlap
-        if (start <= fixtureEnd && end >= existingFixture.startChannel) {
-          return existingFixture;
-        }
-      }
+  // How many channels the fixture will use once saved.
+  const footprint = useMemo(() => {
+    if (!definitionChanged && !modeChanged) {
+      return fixture?.channelCount || currentMode?.channelCount || 1;
     }
-    return null;
-  };
-
-  // Find next available channel that can fit the fixture
-  const findNextAvailableChannel = useCallback((univ: number, channelCount: number) => {
-    const fixturesInUniverse = existingFixtures
-      .filter((f: { universe: number }) => f.universe === univ)
-      .sort((a: { startChannel: number }, b: { startChannel: number }) => a.startChannel - b.startChannel);
-
-    // Check if we can start at channel 1
-    if (fixturesInUniverse.length === 0 || fixturesInUniverse[0].startChannel > channelCount) {
-      return 1;
-    }
-
-    // Check gaps between fixtures
-    for (let i = 0; i < fixturesInUniverse.length; i++) {
-      const currentFixture = fixturesInUniverse[i];
-      const currentEnd = currentFixture.startChannel + (currentFixture.mode?.channelCount || 1) - 1;
-      
-      // Check if there's space after this fixture
-      const nextStart = currentEnd + 1;
-      
-      if (i === fixturesInUniverse.length - 1) {
-        // Last fixture, check if there's room after it
-        if (nextStart + channelCount - 1 <= 512) {
-          return nextStart;
-        }
-      } else {
-        // Check gap to next fixture
-        const nextFixture = fixturesInUniverse[i + 1];
-        if (nextStart + channelCount - 1 < nextFixture.startChannel) {
-          return nextStart;
-        }
-      }
-    }
-
-    // No space found in this universe
-    return -1;
-  }, [existingFixtures]);
+    const modes = selectedModelData?.modes ?? [];
+    const selectedMode = modes.find((mode) => mode.id === selectedModeId);
+    if (selectedMode) return selectedMode.channelCount || 1;
+    // With no mode the fixture uses the definition's own channels. The model
+    // list doesn't say how many there are; the longest mode is a lower bound.
+    const largestMode = Math.max(0, ...modes.map((mode) => mode.channelCount));
+    return largestMode || (definitionChanged ? 0 : fixture?.channelCount) || 1;
+  }, [fixture, definitionChanged, modeChanged, currentMode, selectedModelData, selectedModeId]);
 
   // Auto-select next available channel when toggled
   useEffect(() => {
@@ -232,16 +198,15 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       const universeNum = parseInt(universe, 10);
       if (isNaN(universeNum)) return;
 
-      const channelCount = getSelectedModeChannelCount();
-      const nextChannel = findNextAvailableChannel(universeNum, channelCount);
+      const nextChannel = findNextAvailableChannel(existingFixtures, universeNum, footprint);
 
       if (nextChannel > 0) {
         setStartChannel(nextChannel.toString());
       } else {
-        setError(`No space available in universe ${universe} for fixture with ${channelCount} channels`);
+        setError(`No space available in universe ${universe} for fixture with ${footprint} channels`);
       }
     }
-  }, [autoSelectChannel, universe, selectedModeId, getSelectedModeChannelCount, findNextAvailableChannel]);
+  }, [autoSelectChannel, universe, selectedModeId, footprint, existingFixtures]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -268,20 +233,24 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       return;
     }
 
-    // Check for channel overlap (excluding current fixture)
-    const overlap = checkChannelOverlap(universeNum, startChannelNum);
-    if (overlap) {
-      const channelCount = getSelectedModeChannelCount();
-      const endChannel = startChannelNum + channelCount - 1;
-      setError(`Channel overlap detected with fixture "${overlap.name}" (U${overlap.universe}:${overlap.startChannel}-${overlap.startChannel + (overlap.mode?.channelCount || 1) - 1}). Your fixture would use channels ${startChannelNum}-${endChannel}.`);
-      return;
-    }
+    // If neither the address nor the number of channels can change, don't
+    // check them: a rename must still work on a rig that already overlaps.
+    const addressChanged = universeNum !== fixture.universe || startChannelNum !== fixture.startChannel;
+    if (addressChanged || definitionChanged || modeChanged) {
+      const endChannel = startChannelNum + footprint - 1;
 
-    // Check if channels exceed DMX limit
-    const channelCount = getSelectedModeChannelCount();
-    if (startChannelNum + channelCount - 1 > 512) {
-      setError(`Channels exceed DMX limit of 512. Your fixture would use channels ${startChannelNum}-${startChannelNum + channelCount - 1}.`);
-      return;
+      const overlap = findOverlappingFixture(existingFixtures, universeNum, startChannelNum, footprint);
+      if (overlap) {
+        const overlapEnd = overlap.startChannel + patchedFootprint(overlap) - 1;
+        setError(`Channel overlap detected with fixture "${overlap.name}" (U${overlap.universe}:${overlap.startChannel}-${overlapEnd}). Your fixture would use channels ${startChannelNum}-${endChannel}.`);
+        return;
+      }
+
+      // Check if channels exceed DMX limit
+      if (endChannel > 512) {
+        setError(`Channels exceed DMX limit of 512. Your fixture would use channels ${startChannelNum}-${endChannel}.`);
+        return;
+      }
     }
 
     updateFixture({
