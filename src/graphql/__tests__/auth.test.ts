@@ -39,6 +39,21 @@ describe('auth GraphQL device fields', () => {
     expect(operationsSelecting(generated, 'fingerprint')).toEqual(['GetDevicesDocument']);
   });
 
+  it('selects only summary fields for the settings device card', () => {
+    const fieldNames = (doc: DocumentNode) => {
+      const names: string[] = [];
+      visit(doc, {
+        Field(node) {
+          names.push(node.name.value);
+        },
+      });
+      return names;
+    };
+    const summaryFields = ['devices', 'id', 'name', 'isAuthorized', 'defaultRole'];
+    expect(fieldNames(authDocuments.GET_DEVICE_SUMMARIES)).toEqual(summaryFields);
+    expect(fieldNames(generated.GetDeviceSummariesDocument)).toEqual(summaryFields);
+  });
+
   it('still sends the fingerprint variable when a device checks in or registers', () => {
     const variableNames = (doc: DocumentNode) =>
       doc.definitions.flatMap((d) =>

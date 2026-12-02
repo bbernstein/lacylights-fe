@@ -255,6 +255,18 @@ export const GET_DEVICES = gql`
   }
 `;
 
+/** List devices with only the fields shown on the Settings card (admin only) */
+export const GET_DEVICE_SUMMARIES = gql`
+  query GetDeviceSummaries {
+    devices {
+      id
+      name
+      isAuthorized
+      defaultRole
+    }
+  }
+`;
+
 /** Get a device by ID (admin only) */
 export const GET_DEVICE = gql`
   ${DEVICE_FRAGMENT}
