@@ -6,6 +6,7 @@ import {
   UPDATE_FIXTURE_INSTANCE,
   DELETE_FIXTURE_INSTANCE,
   GET_PROJECT_FIXTURES,
+  GET_PROJECT_FIXTURE_IDS,
   REORDER_PROJECT_FIXTURES,
   REORDER_LOOK_FIXTURES,
   SUGGEST_CHANNEL_ASSIGNMENT,
@@ -32,6 +33,11 @@ describe('GraphQL Fixtures', () => {
     it('exports GET_PROJECT_FIXTURES query', () => {
       expect(GET_PROJECT_FIXTURES).toBeDefined();
       expect(GET_PROJECT_FIXTURES.kind).toBe('Document');
+    });
+
+    it('exports GET_PROJECT_FIXTURE_IDS query', () => {
+      expect(GET_PROJECT_FIXTURE_IDS).toBeDefined();
+      expect(GET_PROJECT_FIXTURE_IDS.kind).toBe('Document');
     });
 
     it('exports SUGGEST_CHANNEL_ASSIGNMENT query', () => {
@@ -149,6 +155,15 @@ describe('GraphQL Fixtures', () => {
       expect(queryString).toContain('query');
       expect(queryString?.toLowerCase()).toContain('projectfixtures');
       expect(queryString).toContain('$projectId');
+    });
+
+    it('GET_PROJECT_FIXTURE_IDS needs a project ID and leaves out channels', () => {
+      const queryString = GET_PROJECT_FIXTURE_IDS.loc?.source.body;
+      expect(queryString).toContain('query GetProjectFixtureIds(');
+      expect(queryString).toContain('$projectId: ID!');
+      expect(queryString).toContain('project(id: $projectId)');
+      expect(queryString).toContain('fixtures');
+      expect(queryString).not.toContain('channels');
     });
 
     it('SUGGEST_CHANNEL_ASSIGNMENT contains expected content', () => {
