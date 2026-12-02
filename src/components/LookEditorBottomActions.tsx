@@ -7,6 +7,52 @@ import {
   EyeSlashIcon,
 } from '@heroicons/react/24/outline';
 import { CheckIcon, XMarkIcon } from '@heroicons/react/24/solid';
+import { SaveMessage } from '@/utils/staleFixtures';
+
+/**
+ * Props for the LookSaveMessage component
+ */
+interface LookSaveMessageProps {
+  message: SaveMessage;
+  /** Called when the dismiss button is pressed */
+  onDismiss?: () => void;
+  /** Layout classes for the row */
+  className?: string;
+  /** Test ID for the message text */
+  testId: string;
+}
+
+/**
+ * One-line result of a look save, with a dismiss button.
+ * Errors are red alerts; notices are amber status messages.
+ */
+export function LookSaveMessage({
+  message,
+  onDismiss,
+  className = 'flex',
+  testId,
+}: LookSaveMessageProps) {
+  const isError = message.kind === 'error';
+  return (
+    <div
+      className={`${className} items-center justify-between px-3 py-2 text-sm ${
+        isError ? 'bg-red-900 text-red-100' : 'bg-amber-900 text-amber-100'
+      }`}
+    >
+      <span role={isError ? 'alert' : 'status'} data-testid={testId} className="min-w-0 break-words">
+        {message.text}
+      </span>
+      <button
+        type="button"
+        onClick={onDismiss}
+        className="ml-3 p-1 flex-shrink-0 rounded hover:bg-white/10 transition-colors touch-manipulation"
+        aria-label="Dismiss save message"
+      >
+        <XMarkIcon className="h-4 w-4" />
+      </button>
+    </div>
+  );
+}
 
 /**
  * Props for the LookEditorBottomActions component
@@ -30,6 +76,10 @@ interface LookEditorBottomActionsProps {
   onRedo: () => void;
   /** Called when preview toggle is pressed */
   onTogglePreview: () => void;
+  /** Result of the last save, shown above the buttons */
+  saveMessage?: SaveMessage | null;
+  /** Called when the save message is dismissed */
+  onDismissSaveMessage?: () => void;
   /** Test ID for the component */
   testId?: string;
 }
@@ -69,6 +119,8 @@ export default function LookEditorBottomActions({
   onUndo,
   onRedo,
   onTogglePreview,
+  saveMessage,
+  onDismissSaveMessage,
   testId = 'look-editor-bottom-actions',
 }: LookEditorBottomActionsProps) {
   return (
@@ -76,6 +128,15 @@ export default function LookEditorBottomActions({
       className="fixed bottom-16 left-0 right-0 bg-gray-800 border-t border-gray-700 px-4 py-3 md:hidden z-40"
       data-testid={testId}
     >
+      {saveMessage && (
+        <LookSaveMessage
+          message={saveMessage}
+          onDismiss={onDismissSaveMessage}
+          className="flex rounded-md mb-3 max-w-lg mx-auto"
+          testId={`${testId}-save-message`}
+        />
+      )}
+
       <div className="flex items-center justify-between max-w-lg mx-auto">
         {/* Undo/Redo group */}
         <div className="flex items-center space-x-1">

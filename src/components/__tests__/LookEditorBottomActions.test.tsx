@@ -253,4 +253,59 @@ describe('LookEditorBottomActions', () => {
       );
     });
   });
+
+  describe('Save message', () => {
+    const messageId = 'look-editor-bottom-actions-save-message';
+
+    it('shows an error as an alert', () => {
+      render(
+        <LookEditorBottomActions
+          {...defaultProps}
+          saveMessage={{ kind: 'error', text: 'Something went wrong' }}
+          onDismissSaveMessage={jest.fn()}
+        />
+      );
+
+      expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong');
+      expect(screen.getByTestId(messageId).textContent).toBe('Something went wrong');
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    });
+
+    it('shows a notice as a status', () => {
+      render(
+        <LookEditorBottomActions
+          {...defaultProps}
+          saveMessage={{ kind: 'notice', text: 'Some fixtures were removed' }}
+          onDismissSaveMessage={jest.fn()}
+        />
+      );
+
+      expect(screen.getByRole('status')).toHaveTextContent('Some fixtures were removed');
+      expect(screen.getByTestId(messageId)).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('calls onDismissSaveMessage when dismissed', () => {
+      const onDismissSaveMessage = jest.fn();
+      render(
+        <LookEditorBottomActions
+          {...defaultProps}
+          saveMessage={{ kind: 'error', text: 'Something went wrong' }}
+          onDismissSaveMessage={onDismissSaveMessage}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss save message' }));
+      expect(onDismissSaveMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('draws nothing without a message', () => {
+      const { rerender } = render(<LookEditorBottomActions {...defaultProps} />);
+      expect(screen.queryByTestId(messageId)).not.toBeInTheDocument();
+      expect(screen.queryByLabelText('Dismiss save message')).not.toBeInTheDocument();
+
+      rerender(<LookEditorBottomActions {...defaultProps} saveMessage={null} />);
+      expect(screen.queryByTestId(messageId)).not.toBeInTheDocument();
+    });
+  });
 });
