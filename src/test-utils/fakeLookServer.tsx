@@ -31,6 +31,8 @@ export interface FakeLookServer {
   nullProject: boolean;
   /** Fail the next GetLook with a network error. */
   failNextGetLook: boolean;
+  /** Answer GetLook this much later, as a slow network does. */
+  getLookDelayMs: number;
   /** Reject the next updateLook with this GraphQL error text. */
   nextUpdateError: string | null;
   updateCalls: Array<{ id: string; input: Record<string, unknown> }>;
@@ -256,7 +258,7 @@ export function createFakeLookServer(): FakeLookServer {
         } catch (error) {
           observer.error(error);
         }
-      }, 0);
+      }, operation.operationName === 'GetLook' ? server.getLookDelayMs : 0);
       return () => clearTimeout(timer);
     });
   });
@@ -276,6 +278,7 @@ export function createFakeLookServer(): FakeLookServer {
     failFixtureIdQuery: false,
     nullProject: false,
     failNextGetLook: false,
+    getLookDelayMs: 0,
     nextUpdateError: null,
     updateCalls: [],
     counts: { getLook: 0, fixtureIds: 0 },

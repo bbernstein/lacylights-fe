@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
-import { useQuery, useMutation } from '@apollo/client';
+import { useQuery, useMutation, useApolloClient } from '@apollo/client';
 import { useCurrentActiveLook } from '@/hooks/useCurrentActiveLook';
 import { GET_LOOK, UPDATE_LOOK, START_PREVIEW_SESSION, CANCEL_PREVIEW_SESSION, UPDATE_PREVIEW_CHANNEL, INITIALIZE_PREVIEW_WITH_LOOK } from '@/graphql/looks';
 import { GET_PROJECT_FIXTURES, REORDER_LOOK_FIXTURES } from '@/graphql/fixtures';
@@ -30,6 +30,17 @@ import ChannelSlider from './ChannelSlider';
 import { generateUUID } from '@/utils/uuid';
 import { sparseToDense, denseToSparse } from '@/utils/channelConversion';
 import { useUndoStack, UndoDelta, FixtureDelta, UndoAction } from '@/hooks/useUndoStack';
+import {
+  SaveMessage,
+  STALE_FIXTURES_ERROR,
+  STALE_FIXTURES_NOTICE,
+  fetchProjectFixtureIds,
+  findFixturesDeletedElsewhere,
+  getSaveErrorMessage,
+  isMissingFixtureError,
+  splitByCurrentFixtures,
+} from '@/utils/staleFixtures';
+import { LookSaveMessage } from './LookEditorBottomActions';
 import { SharedEditorState } from './LookEditorLayout';
 
 interface ChannelListEditorProps {
@@ -54,6 +65,12 @@ interface ChannelListEditorProps {
 // Extended FixtureValue interface with lookOrder for sorting
 interface LookFixtureValue extends FixtureValue {
   lookOrder?: number;
+}
+
+/** One fixture as it is sent to the server */
+interface SubmittedFixtureValue {
+  fixtureId: string;
+  channels: { offset: number; value: number }[];
 }
 
 interface ColorSwatchProps {
@@ -367,7 +384,28 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
 
   const [lookName, setLookName] = useState('');
   const [lookDescription, setLookDescription] = useState('');
+  // Sort and reorder errors; the result of a save is in saveMessage
   const [error, setError] = useState<string | null>(null);
+
+  const client = useApolloClient();
+
+  // True while a save runs, including the check before it. The ref stops a
+  // second submit that comes before the button is disabled or skips the button.
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+
+  // Result of the last save. With shared state the parent holds it, so there is only one.
+  const [localSaveMessage, setLocalSaveMessage] = useState<SaveMessage | null>(null);
+  const saveMessage = sharedState ? sharedState.saveMessage : localSaveMessage;
+  const setSaveMessage = sharedState ? sharedState.onSaveMessageChange : setLocalSaveMessage;
+  const saveMessageRef = useRef<HTMLDivElement>(null);
+
+  // The list may be scrolled when a save ends (a Stream Dock can save too)
+  useEffect(() => {
+    if (saveMessage) {
+      saveMessageRef.current?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [saveMessage]);
 
   // Preview mode state
   const [previewMode, setPreviewMode] = useState(false);
@@ -617,6 +655,19 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     skip: !look?.project?.id,
   });
 
+  // Forget pending adds of fixtures that were deleted elsewhere
+  const projectFixtures: FixtureInstance[] | undefined = projectFixturesData?.project?.fixtures;
+  useEffect(() => {
+    // Not loaded yet: nothing is known to be deleted
+    if (!projectFixtures) return;
+
+    const projectFixtureIds = new Set(projectFixtures.map((fixture) => fixture.id));
+    setSelectedFixturesToAdd(prev => {
+      const existing = Array.from(prev).filter(id => projectFixtureIds.has(id));
+      return existing.length === prev.size ? prev : new Set(existing);
+    });
+  }, [projectFixtures, selectedFixturesToAdd]);
+
   // Subscribe to current active look updates to check if this look is currently being played
   const { currentActiveLook } = useCurrentActiveLook();
 
@@ -634,17 +685,10 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
         handleClose();
       }
     },
-    onError: (error) => {
-
-      if (error.graphQLErrors?.length > 0) {
-        setError(error.graphQLErrors[0].message);
-      } else if (error.networkError) {
-        setError(`Network error: ${error.networkError.message}`);
-      } else {
-        setError(error.message);
-      }
-    },
+    // No onError: with it Apollo would hide the error from handleSubmit
   });
+
+  const saveInProgress = updating || saving;
 
   const [startPreviewSession] = useMutation(START_PREVIEW_SESSION, {
     onCompleted: (data) => {
@@ -1511,11 +1555,28 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
+  // Remove fixtures that were deleted elsewhere; every other edit stays
+  const removeDeletedFixtures = (fixtureIds: string[]) => {
+    if (sharedState) {
+      sharedState.onFixturesDeleted(fixtureIds);
+      return;
+    }
+    const deleted = new Set(fixtureIds);
+    const withoutDeletedKeys = <T,>(prev: Map<string, T>) =>
+      new Map(Array.from(prev).filter(([id]) => !deleted.has(id)));
+    setLocalChannelValues(withoutDeletedKeys);
+    setLocalActiveChannels(withoutDeletedKeys);
+    setInitialChannelValues(withoutDeletedKeys);
+    setLocalRemovedFixtures(prev => new Set(Array.from(prev).filter(id => !deleted.has(id))));
+  };
 
-    if (!look) return;
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+
+    if (!look || savingRef.current) return;
+
+    setError(null);
+    setSaveMessage(null);
 
     // Build fixture values from active fixtures
     // Convert dense format to sparse for mutation, but only include active channels
@@ -1547,16 +1608,67 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
       }
     });
 
-    updateLook({
-      variables: {
-        id: look.id,
-        input: {
-          name: lookName,
-          description: lookDescription || undefined,
-          fixtureValues,
+    const projectId = look.project?.id;
+    let submittedIds: string[] = [];
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      // Leave out fixtures that were deleted elsewhere: the server rejects the
+      // whole save if even one is unknown
+      const { kept, droppedIds } = splitByCurrentFixtures<SubmittedFixtureValue>(
+        fixtureValues,
+        await fetchProjectFixtureIds(client, projectId)
+      );
+      submittedIds = kept.map((value) => value.fixtureId);
+
+      await updateLook({
+        variables: {
+          id: look.id,
+          input: {
+            name: lookName,
+            description: lookDescription || undefined,
+            fixtureValues: kept,
+          },
         },
-      },
-    });
+      });
+
+      if (droppedIds.length > 0) {
+        setSaveMessage({ kind: 'notice', text: STALE_FIXTURES_NOTICE });
+      }
+      if (droppedIds.length > 0 || sharedState?.isRecoveryPending()) {
+        // The parent still holds the deleted fixtures or the edits it protected
+        await sharedState?.onRecoveredSave().catch((reloadError) => {
+          // The look is saved, so this is not a failed save
+          console.error('Failed to reload look after save:', reloadError);
+        });
+      }
+    } catch (saveError) {
+      let staleFixturesRemoved = false;
+      // A fixture may have been deleted between the check and the save
+      if (isMissingFixtureError(saveError)) {
+        sharedState?.onBeforeRecoveryRefetch();
+        // Not refetchLook(): that would reset the name, description and pending adds
+        const deletedIds = await findFixturesDeletedElsewhere(client, {
+          lookId: look.id,
+          projectId,
+          submittedIds,
+          previousLookIds: new Set<string>(
+            look.fixtureValues.map((fv: LookFixtureValue) => fv.fixture.id)
+          ),
+        });
+        if (deletedIds.length > 0) {
+          removeDeletedFixtures(deletedIds);
+          staleFixturesRemoved = true;
+        }
+      }
+      setSaveMessage({
+        kind: 'error',
+        text: staleFixturesRemoved ? STALE_FIXTURES_ERROR : getSaveErrorMessage(saveError),
+      });
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   };
 
   // Helper function to apply all current look values to preview
@@ -1615,6 +1727,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     setLookName('');
     setLookDescription('');
     setError(null);
+    setSaveMessage(null);
     setPreviewError(null);
     setShowAddFixtures(false);
     setSelectedFixturesToAdd(new Set());
@@ -1625,7 +1738,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     if (onClose) {
       onClose();
     }
-  }, [previewMode, previewSessionId, cancelPreviewSession, clearHistory, onClose]);
+  }, [previewMode, previewSessionId, cancelPreviewSession, clearHistory, onClose, setSaveMessage]);
 
   // Close handler - checks for unsaved changes
   const handleClose = useCallback(() => {
@@ -1787,13 +1900,25 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
                   )}
                   <button
                     type="submit"
-                    disabled={updating || !lookName.trim()}
+                    disabled={saveInProgress || !lookName.trim()}
                     className="inline-flex justify-center rounded-md border border-transparent bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {updating ? 'Saving...' : 'Save Changes'}
+                    {saveInProgress ? 'Saving...' : 'Save Changes'}
                   </button>
                 </div>
               </div>
+
+              {/* Result of the last save */}
+              {saveMessage && (
+                <div ref={saveMessageRef}>
+                  <LookSaveMessage
+                    message={saveMessage}
+                    onDismiss={() => setSaveMessage(null)}
+                    className="flex rounded-md"
+                    testId="channel-list-save-message"
+                  />
+                </div>
+              )}
 
               {/* Preview Mode Toggle */}
               <div className="flex items-center justify-between p-4 bg-gray-100 dark:bg-gray-700/50 rounded-lg border border-gray-300 dark:border-gray-600">
@@ -2179,7 +2304,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
         onSave={handleModalSave}
         onDiscard={handleModalDiscard}
         onCancel={handleModalCancel}
-        saveInProgress={updating}
+        saveInProgress={saveInProgress}
       />
     </div>
   );
