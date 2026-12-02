@@ -9,6 +9,7 @@ import BottomSheet from './BottomSheet';
 import { useIsMobile } from '@/hooks/useMediaQuery';
 import { useFixtureModels, FixtureModelOption } from '@/hooks/useFixtureModels';
 import { useFixtureSourcePrecedence } from '@/hooks/useFixtureSourcePrecedence';
+import { findCurrentMode } from '@/lib/fixtureFootprint';
 import { hasDuplicateModels, sortDefinitionsByPrecedence } from '@/lib/fixtureSources';
 import ModelOptionLabel, { SelectedModelSource } from './ModelOptionLabel';
 
@@ -26,7 +27,9 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
   const [universe, setUniverse] = useState("1");
   const [startChannel, setStartChannel] = useState("1");
   const [selectedDefinitionId, setSelectedDefinitionId] = useState('');
-  const [selectedModeId, setSelectedModeId] = useState('');
+  // The mode the user picked ('' = "Select mode..."); null = the user has not
+  // picked a mode. Picking the fixture's current mode counts as not picked.
+  const [pickedModeId, setPickedModeId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -34,7 +37,6 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
   const [autoSelectChannel, setAutoSelectChannel] = useState(false);
 
   const [manufacturers, setManufacturers] = useState<string[]>([]);
-  const [selectedModelData, setSelectedModelData] = useState<FixtureModelOption | null>(null);
 
   // Get existing fixtures for overlap validation
   const { data: fixturesData } = useQuery(GET_PROJECT_FIXTURES, {
@@ -53,17 +55,7 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     },
   });
 
-  const { loadModels: getModels, models: loadedModels, loading: loadingModels } = useFixtureModels({
-    onCompleted: (definitions) => {
-      // If we're editing a fixture and this is for the current manufacturer, set the model data
-      if (fixture && manufacturer === fixture.manufacturer) {
-        const currentModel = definitions.find((def) => def.id === fixture.definitionId);
-        if (currentModel) {
-          setSelectedModelData(currentModel);
-        }
-      }
-    },
-  });
+  const { loadModels: getModels, models: loadedModels, loading: loadingModels } = useFixtureModels();
 
   // Same-model definitions (one per source) are listed in source precedence
   // order; selecting by model name picks the preferred one. The fixture's own
@@ -74,6 +66,23 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     () => sortDefinitionsByPrecedence(loadedModels, precedence),
     [loadedModels, precedence],
   );
+
+  const selectedModelData = useMemo<FixtureModelOption | null>(
+    () => loadedModels.find((m) => m.id === selectedDefinitionId) ?? null,
+    [loadedModels, selectedDefinitionId],
+  );
+  const definitionChanged = !!fixture && selectedDefinitionId !== fixture.definitionId;
+  const currentMode = useMemo(
+    () =>
+      fixture && selectedModelData && !definitionChanged
+        ? findCurrentMode(selectedModelData.modes, fixture)
+        : undefined,
+    [fixture, selectedModelData, definitionChanged],
+  );
+  const selectedModeId = pickedModeId ?? currentMode?.id ?? '';
+  // Only a user pick changes the mode; a model list that is still loading,
+  // failed or reloaded does not.
+  const modeChanged = pickedModeId !== null;
 
   const [updateFixture, { loading: updating }] = useMutation(UPDATE_FIXTURE_INSTANCE, {
     onCompleted: () => {
@@ -105,8 +114,8 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       setUniverse(fixture.universe.toString());
       setStartChannel(fixture.startChannel.toString());
       setSelectedDefinitionId(fixture.definitionId);
-      // Note: modeId not needed with flattened structure
-      
+      setPickedModeId(null);
+
       // Load models for the manufacturer
       getModels({ variables: { manufacturer: fixture.manufacturer } });
       
@@ -121,20 +130,9 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       // Reset model selection when changing to a different manufacturer
       setModel('');
       setSelectedDefinitionId('');
-      setSelectedModeId('');
-      setSelectedModelData(null);
+      setPickedModeId(null);
     }
   }, [manufacturer, getModels, fixture]);
-
-  // Set selectedModelData when models are loaded and we have a fixture
-  useEffect(() => {
-    if (fixture && loadedModels.length > 0) {
-      const currentModel = loadedModels.find(m => m.id === fixture.definitionId);
-      if (currentModel) {
-        setSelectedModelData(currentModel);
-      }
-    }
-  }, [loadedModels, fixture]);
 
   const handleManufacturerSearch = (search: string) => {
     if (search) {
@@ -156,13 +154,13 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     setModel(modelName);
     if (selectedModel) {
       setSelectedDefinitionId(selectedModel.id);
-      setSelectedModelData(selectedModel);
-      setSelectedModeId('');
+      setPickedModeId(null);
     }
   };
 
   const handleModeSelect = (modeId: string) => {
-    setSelectedModeId(modeId);
+    // Compare now, not on save: the model list may be gone by then.
+    setPickedModeId(modeId === (currentMode?.id ?? '') ? null : modeId);
   };
 
   // Get channel count for the selected mode
@@ -293,7 +291,9 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
           name,
           description: description || null,
           definitionId: selectedDefinitionId,
-          modeId: selectedModeId || null,
+          // The backend rebuilds the fixture's channels whenever modeId is
+          // present (null clears the mode), so leave it out if unchanged.
+          ...(definitionChanged || modeChanged ? { modeId: selectedModeId || null } : {}),
           universe: universeNum,
           startChannel: startChannelNum,
         },
@@ -317,8 +317,7 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     setUniverse("1");
     setStartChannel("1");
     setSelectedDefinitionId('');
-    setSelectedModeId('');
-    setSelectedModelData(null);
+    setPickedModeId(null);
     setName('');
     setDescription('');
     setError(null);
