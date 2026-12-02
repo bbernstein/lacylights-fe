@@ -619,4 +619,68 @@ describe('DeviceManagementModal', () => {
       });
     });
   });
+
+  describe('fingerprint display', () => {
+    let confirmSpy: jest.SpyInstance;
+
+    beforeEach(() => {
+      confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    });
+
+    afterEach(() => {
+      confirmSpy.mockRestore();
+    });
+
+    it('keeps showing the fingerprint after a revoke response that omits it', async () => {
+      const device = { ...mockDevices[0], defaultUser: null, groups: [] };
+      const deviceWithoutFingerprint = Object.fromEntries(
+        Object.entries(device).filter(([key]) => key !== 'fingerprint')
+      );
+      const mocks = [
+        {
+          request: { query: GET_DEVICES },
+          result: { data: { devices: [device] } },
+        },
+        {
+          request: { query: REVOKE_DEVICE, variables: { id: 'device-1' } },
+          result: {
+            data: { revokeDevice: { ...deviceWithoutFingerprint, isAuthorized: false } },
+          },
+        },
+        {
+          // The refetch stays pending, so the test sees only the mutation's cache update.
+          request: { query: GET_DEVICES },
+          result: { data: { devices: [device] } },
+          delay: 100000,
+        },
+      ];
+
+      render(
+        <MockedProvider mocks={mocks}>
+          <DeviceManagementModal {...defaultProps} />
+        </MockedProvider>
+      );
+
+      fireEvent.click(await screen.findByTitle('Revoke authorization'));
+
+      await waitFor(() => {
+        expect(screen.getByText('Pending')).toBeInTheDocument();
+      });
+      expect(screen.getByText('abc123...l012')).toBeInTheDocument();
+    });
+
+    it.each(['', '********'])('renders a device whose fingerprint is %p', async (fingerprint) => {
+      renderWithProvider([
+        {
+          request: { query: GET_DEVICES },
+          result: { data: { devices: [{ ...mockDevices[0], fingerprint }] } },
+        },
+      ]);
+
+      expect(await screen.findByText('Front of House iPad')).toBeInTheDocument();
+      if (fingerprint) {
+        expect(screen.getByText(fingerprint)).toBeInTheDocument();
+      }
+    });
+  });
 });

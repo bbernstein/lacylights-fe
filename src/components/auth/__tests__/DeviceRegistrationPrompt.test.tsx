@@ -87,7 +87,6 @@ const registeredDeviceMock = {
         device: {
           id: 'device-1',
           name: 'Test Device',
-          fingerprint: TEST_DEVICE_ID,
           isAuthorized: true,
           defaultRole: 'PLAYER',
           lastSeenAt: null,

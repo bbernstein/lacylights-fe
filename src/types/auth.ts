@@ -144,8 +144,6 @@ export interface Session {
 export interface Device {
   id: string;
   name: string;
-  /** Unique device fingerprint */
-  fingerprint: string;
   /** Whether this device is authorized */
   isAuthorized: boolean;
   /** Default user to authenticate as when device connects */

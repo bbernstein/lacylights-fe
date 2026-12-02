@@ -550,7 +550,6 @@ describe('AuthContext', () => {
         __typename: 'Device',
         id: 'device-1',
         name: 'Stage Manager iPad',
-        fingerprint: 'test-device-fingerprint',
         isAuthorized: true,
         defaultRole: 'OPERATOR',
         lastSeenAt: null,

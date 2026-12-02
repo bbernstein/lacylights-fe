@@ -53,7 +53,6 @@ export const DEVICE_FRAGMENT = gql`
   fragment DeviceFields on Device {
     id
     name
-    fingerprint
     isAuthorized
     defaultRole
     lastSeenAt
@@ -238,7 +237,6 @@ export const GET_USER_GROUP = gql`
       devices {
         id
         name
-        fingerprint
         isAuthorized
         lastSeenAt
       }
@@ -246,12 +244,13 @@ export const GET_USER_GROUP = gql`
   }
 `;
 
-/** List all devices (admin only) */
+/** List all devices for the Manage Devices screen, which displays the fingerprint (admin only) */
 export const GET_DEVICES = gql`
   ${DEVICE_FRAGMENT}
   query GetDevices {
     devices {
       ...DeviceFields
+      fingerprint
     }
   }
 `;

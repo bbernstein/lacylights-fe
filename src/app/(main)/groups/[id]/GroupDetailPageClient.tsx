@@ -373,7 +373,7 @@ export default function GroupDetailPageClient({ groupId: groupIdProp }: GroupDet
           </h3>
           {group.devices && group.devices.length > 0 ? (
             <div className="space-y-2">
-              {group.devices.map((device: { id: string; name: string; fingerprint: string; isAuthorized: boolean; lastSeenAt?: string }) => (
+              {group.devices.map((device: { id: string; name: string; isAuthorized: boolean; lastSeenAt?: string }) => (
                 <div key={device.id} className="flex items-center justify-between p-3 rounded bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600">
                   <div>
                     <span className="text-gray-900 dark:text-white font-medium">{device.name}</span>
