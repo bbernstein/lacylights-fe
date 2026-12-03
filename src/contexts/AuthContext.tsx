@@ -7,15 +7,16 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
 } from 'react';
 import { useLazyQuery, useMutation, useApolloClient } from '@apollo/client';
+import { useRouter } from 'next/navigation';
 import {
   GET_ME,
   GET_AUTH_ENABLED,
   LOGIN,
   LOGOUT,
   LOGOUT_ALL,
-  REFRESH_TOKEN,
   REGISTER,
   CHECK_DEVICE_AUTHORIZATION,
 } from '@/graphql/auth';
@@ -27,6 +28,9 @@ import type {
   UserGroup,
 } from '@/types/auth';
 import { UserRole } from '@/types';
+import { loginUrlForCurrentPage, useLoginRenewal } from '@/hooks/useLoginRenewal';
+import { renewLogin, setServerAuthOff } from '@/lib/auth-renewal';
+import type { RenewalOutcome } from '@/lib/auth-renewal';
 import {
   ACCESS_TOKEN_KEY,
   clearTokens,
@@ -162,6 +166,14 @@ interface AuthProviderProps {
 export function AuthProvider({ children }: AuthProviderProps) {
   const apolloClient = useApolloClient();
 
+  // The router may be a new object on each render. In a ref, it cannot make
+  // page load run again.
+  const router = useRouter();
+  const routerRef = useRef(router);
+  useEffect(() => {
+    routerRef.current = router;
+  });
+
   // Core state
   const [user, setUser] = useState<AuthUser | null>(null);
   const [isAuthEnabled, setIsAuthEnabled] = useState(false);
@@ -169,6 +181,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [isInitialized, setIsInitialized] = useState(false);
   const [isDeviceAuth, setIsDeviceAuth] = useState(false);
   const [deviceName, setDeviceName] = useState<string | null>(null);
+
+  /** Whether the page has a signed-in user, for code that runs after a wait. */
+  const hasSignedInUser = useRef(false);
+  useEffect(() => {
+    hasSignedInUser.current = user !== null && !isDeviceAuth;
+  }, [user, isDeviceAuth]);
+
+  /** Whether page load got no answer to whether auth is enabled. */
+  const authCheckFailed = useRef(false);
 
   // GraphQL queries and mutations
   const [checkAuthEnabled] = useLazyQuery(GET_AUTH_ENABLED, {
@@ -182,7 +203,6 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [loginMutation] = useMutation(LOGIN);
   const [logoutMutation] = useMutation(LOGOUT);
   const [logoutAllMutation] = useMutation(LOGOUT_ALL);
-  const [refreshTokenMutation] = useMutation(REFRESH_TOKEN);
   const [registerMutation] = useMutation(REGISTER);
 
   /**
@@ -223,6 +243,27 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, [apolloClient]);
 
   /**
+   * Loads the signed-in user. Returns null if there is none or the request failed.
+   */
+  const loadUser = useCallback(async (): Promise<AuthUser | null> => {
+    try {
+      // After an error, `data` can still be the answer to an earlier request.
+      const { data, error } = await fetchMe();
+      return error ? null : data?.me ?? null;
+    } catch {
+      return null;
+    }
+  }, [fetchMe]);
+
+  /**
+   * Shows the login page, unless it is already shown.
+   */
+  const goToLoginPage = useCallback(() => {
+    const loginUrl = loginUrlForCurrentPage();
+    if (loginUrl) routerRef.current.push(loginUrl);
+  }, []);
+
+  /**
    * Initialize auth state on mount.
    * Checks if auth is enabled and loads current user if token exists.
    * Falls back to device auth if JWT auth fails.
@@ -234,7 +275,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
       try {
         // First, check if auth is enabled
         const { data: authEnabledData } = await checkAuthEnabled();
-        const authEnabled = authEnabledData?.authEnabled ?? false;
+        const authEnabled: boolean = authEnabledData?.authEnabled ?? false;
+        // A failed check says nothing about the server
+        authCheckFailed.current = typeof authEnabledData?.authEnabled !== 'boolean';
+        if (!authCheckFailed.current) setServerAuthOff(!authEnabled);
         setIsAuthEnabled(authEnabled);
         setAuthEnabledCookie(authEnabled);
 
@@ -246,81 +290,32 @@ export function AuthProvider({ children }: AuthProviderProps) {
         }
 
         // If auth is enabled and we have a token, try to get current user
-        let jwtAuthSucceeded = false;
+        let signedInUser: AuthUser | null = null;
+        let outcome: RenewalOutcome = 'none';
         const token = localStorage.getItem(ACCESS_TOKEN_KEY);
         if (token) {
-          try {
-            const { data: meData } = await fetchMe();
-            if (meData?.me) {
-              setUser(meData.me);
-              // Ensure session cookie is set (may have expired between sessions)
-              setSessionCookie();
-              jwtAuthSucceeded = true;
-            } else {
-              // Token is invalid or expired, try to refresh
-              const refreshToken = getRefreshToken();
-              if (refreshToken) {
-                try {
-                  const { data: refreshData } = await refreshTokenMutation({
-                    variables: { refreshToken },
-                  });
-                  if (refreshData?.refreshToken) {
-                    storeTokens(
-                      refreshData.refreshToken.accessToken,
-                      refreshData.refreshToken.refreshToken
-                    );
-                    // Fetch full user profile after refresh
-                    const { data: refreshedMeData } = await fetchMe();
-                    if (refreshedMeData?.me) {
-                      setUser(refreshedMeData.me);
-                      jwtAuthSucceeded = true;
-                    }
-                  } else {
-                    // Refresh failed, clear tokens
-                    clearTokens();
-                  }
-                } catch {
-                  // Refresh failed, clear tokens
-                  clearTokens();
-                }
-              }
-            }
-          } catch {
-            // Token validation failed, try to refresh
-            const refreshToken = getRefreshToken();
-            if (refreshToken) {
-              try {
-                const { data: refreshData } = await refreshTokenMutation({
-                  variables: { refreshToken },
-                });
-                if (refreshData?.refreshToken) {
-                  storeTokens(
-                    refreshData.refreshToken.accessToken,
-                    refreshData.refreshToken.refreshToken
-                  );
-                  // Fetch full user profile after refresh
-                  const { data: refreshedMeData } = await fetchMe();
-                  if (refreshedMeData?.me) {
-                    setUser(refreshedMeData.me);
-                    jwtAuthSucceeded = true;
-                  }
-                } else {
-                  clearTokens();
-                }
-              } catch {
-                clearTokens();
-              }
-            }
+          signedInUser = await loadUser();
+          if (!signedInUser && getRefreshToken()) {
+            // The token may have expired. Only renewLogin decides whether the
+            // login is over, so network trouble does not sign the user out.
+            outcome = await renewLogin();
+            if (outcome === 'renewed') signedInUser = await loadUser();
           }
         }
 
-        // If JWT auth didn't succeed, try device auth as fallback
-        if (!jwtAuthSucceeded) {
-          await tryDeviceAuth();
+        if (signedInUser) {
+          setUser(signedInUser);
+          // Ensure session cookie is set (may have expired between sessions)
+          setSessionCookie();
+        } else {
+          // If JWT auth didn't succeed, try device auth as fallback
+          const deviceAuthSucceeded = await tryDeviceAuth();
+          if (!deviceAuthSucceeded && outcome === 'ended') goToLoginPage();
         }
       } catch (error) {
         // If we can't check auth status, assume it's disabled
         console.error('Failed to initialize auth:', error);
+        authCheckFailed.current = true;
         setIsAuthEnabled(false);
         clearAuthEnabledCookie();
       }
@@ -330,7 +325,64 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
 
     initialize();
-  }, [checkAuthEnabled, fetchMe, refreshTokenMutation, tryDeviceAuth]);
+  }, [checkAuthEnabled, loadUser, tryDeviceAuth, goToLoginPage]);
+
+  /**
+   * The server no longer accepts the login: use the device login if there is
+   * one, else show the login page.
+   */
+  const handleLoginEnded = useCallback(async () => {
+    setUser(null);
+    if (!(await tryDeviceAuth())) {
+      goToLoginPage();
+      return;
+    }
+    try {
+      // Do not keep showing data that only the old user could see
+      await apolloClient.resetStore();
+    } catch {
+      // Ignore errors - each component shows its own
+    }
+  }, [tryDeviceAuth, goToLoginPage, apolloClient]);
+
+  /**
+   * The login was renewed. If the page has no signed-in user, for example
+   * because the network was down while it loaded, load the user now.
+   */
+  const handleLoginRenewed = useCallback(async () => {
+    if (hasSignedInUser.current) return;
+
+    const renewedUser = await loadUser();
+    if (!renewedUser) return;
+
+    setUser(renewedUser);
+    // A renewal proves that auth is on, even if the check at page load failed
+    setIsAuthEnabled(true);
+    setAuthEnabledCookie(true);
+    setIsDeviceAuth(false);
+    setDeviceName(null);
+    clearDeviceAuthCookie();
+    try {
+      await apolloClient.reFetchObservableQueries();
+    } catch {
+      // Ignore errors - each component shows its own
+    }
+  }, [loadUser, apolloClient]);
+
+  // Not limited to isAuthEnabled: it is also false when the check at page load
+  // failed, and then the timer is what brings the user back.
+  useLoginRenewal({
+    listen: isInitialized,
+    runTimer: isInitialized,
+    onEnded: handleLoginEnded,
+    onRenewed: handleLoginRenewed,
+  });
+
+  // After a failed check the token may still be fresh, so no renewal is due.
+  // Try one anyway: it brings the user back, or makes the timer keep trying.
+  useEffect(() => {
+    if (isInitialized && authCheckFailed.current) void renewLogin();
+  }, [isInitialized]);
 
   /**
    * Login with email and password.
@@ -406,26 +458,20 @@ export function AuthProvider({ children }: AuthProviderProps) {
    * Refresh the current session.
    */
   const refresh = useCallback(async () => {
-    const refreshToken = getRefreshToken();
-    if (!refreshToken) {
+    if (!getRefreshToken()) {
       throw new Error('No refresh token available');
     }
 
-    const { data } = await refreshTokenMutation({
-      variables: { refreshToken },
-    });
-
-    if (data?.refreshToken) {
-      storeTokens(data.refreshToken.accessToken, data.refreshToken.refreshToken);
-      // Fetch full user profile after storing new tokens
-      const { data: meData } = await fetchMe();
-      if (meData?.me) {
-        setUser(meData.me);
-      }
-    } else {
+    if ((await renewLogin()) !== 'renewed') {
       throw new Error('Token refresh failed');
     }
-  }, [refreshTokenMutation, fetchMe]);
+
+    // Fetch full user profile after storing new tokens
+    const { data: meData } = await fetchMe();
+    if (meData?.me) {
+      setUser(meData.me);
+    }
+  }, [fetchMe]);
 
   /**
    * Register a new account.
