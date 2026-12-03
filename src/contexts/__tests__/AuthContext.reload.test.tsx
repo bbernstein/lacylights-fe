@@ -390,7 +390,7 @@ describe('page loads when the person changes', () => {
       expect([shown(), project(), address(), pageLoads]).toEqual([OTHER_USER, 'Show b', PAGE, 2]);
     });
 
-    it.each([0, 20, 90, 120, 150, 180, 199])('%d ms after the login page started to load', async (ms) => {
+    it.each([0, 20, 90, 120, 150, 180, 199, 205, 230, 290, 350])('%d ms after the login page started to load', async (ms) => {
       await openAs('a');
       signOutElsewhere();
       await run(100);
@@ -399,6 +399,16 @@ describe('page loads when the person changes', () => {
       storeElsewhere('b');
       await run(MINUTE);
       expect([shown(), project(), address()]).toEqual([OTHER_USER, 'Show b', PAGE]);
+    });
+
+    it('when the events arrive late', async () => {
+      await openAs('a');
+      clearTokens();
+      storeTokens(tokenOf('b'), tokenOf('b'));
+      storageEvent(tokenOf('a'), null);
+      storageEvent(null, tokenOf('b'));
+      await run(MINUTE);
+      expect([shown(), project(), address(), pageLoads]).toEqual([OTHER_USER, 'Show b', PAGE, 2]);
     });
 
     it('while the page waits for the server', async () => {
@@ -410,6 +420,61 @@ describe('page loads when the person changes', () => {
       server.down.clear();
       await run(MINUTE);
       expect([shown(), project(), address()]).toEqual([OTHER_USER, 'Show b', PAGE]);
+    });
+  });
+
+  describe('the login page', () => {
+    const openLoginPage = async () => {
+      await openAs('a');
+      signOutElsewhere();
+      await run(MINUTE);
+      expect([shown(), address(), pageLoads]).toEqual(['login form', LOGIN_PAGE, 2]);
+    };
+
+    it('goes on once after a sign-in elsewhere', async () => {
+      await openLoginPage();
+      storeElsewhere('b');
+      await run(10 * MINUTE);
+      expect([shown(), project(), address(), pageLoads]).toEqual([OTHER_USER, 'Show b', PAGE, 3]);
+    });
+
+    it('goes on with the last person when the events arrive late', async () => {
+      await openLoginPage();
+      storeTokens(tokenOf('a'), tokenOf('a'));
+      clearTokens();
+      storeTokens(tokenOf('b'), tokenOf('b'));
+      storageEvent(null, tokenOf('a'));
+      await run(MINUTE);
+      expect([shown(), project(), address(), pageLoads]).toEqual([OTHER_USER, 'Show b', PAGE, 3]);
+    });
+
+    it('goes on after a sign-in elsewhere while it offers to replace a device', async () => {
+      server.deviceApproved = true;
+      await open(null, '/login');
+      await run(MINUTE);
+      expect([shown(), pageLoads]).toEqual(['login form', 1]);
+      storeElsewhere('b');
+      await run(MINUTE);
+      expect([shown(), project(), address(), pageLoads]).toEqual([OTHER_USER, 'Show b', '/', 2]);
+    });
+
+    it.each([
+      ['e-mail', /email/i],
+      ['password', /password/i],
+    ])('keeps a typed %s whatever happens elsewhere', async (_name, label) => {
+      await openLoginPage();
+      fireEvent.change(screen.getByLabelText(label), { target: { value: 'typed' } });
+      for (const change of [
+        () => storeElsewhere('b'),
+        () => storeElsewhere('b', 2),
+        signOutElsewhere,
+        () => storeElsewhere('a'),
+      ]) {
+        change();
+        await run(10 * MINUTE);
+        expect([shown(), address(), pageLoads]).toEqual(['login form', LOGIN_PAGE, 2]);
+        expect(screen.getByLabelText<HTMLInputElement>(label).value).toBe('typed');
+      }
     });
   });
 
