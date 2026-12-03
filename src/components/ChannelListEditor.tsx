@@ -1527,13 +1527,13 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
   };
 
   /** What a save would send now */
-  const buildSaveInput = () => {
+  const buildSaveInput = (switches = activeChannels) => {
     // Build fixture values from active fixtures
     // Convert dense format to sparse for mutation, but only include active channels
     const fixtureValues: SentFixtureValue[] = activeFixtureValues.map((fixtureValue: LookFixtureValue) => {
       const fixtureId = fixtureValue.fixture.id;
       const localDense = channelValues.get(fixtureId);
-      const fixtureActiveChannels = activeChannels.get(fixtureId);
+      const fixtureActiveChannels = switches.get(fixtureId);
 
       if (localDense) {
         // Convert dense to sparse, but filter to only include active channels
@@ -1583,8 +1583,9 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     try {
       const currentIds = await fetchProjectFixtureIds(client, look.project?.id);
       // Collect the edits only now, so that newer ones are saved too, unless
-      // another look was opened meanwhile
-      let sent = buildSaveInputRef.current();
+      // another look was opened meanwhile. Not the newest switches: they are
+      // locked now, and a reload resets them.
+      let sent = buildSaveInputRef.current(activeChannels);
       if (sent.lookId !== look.id) sent = buildSaveInput();
       const { fixtureValues, droppedIds } = leaveOutDeletedFixtures(
         sent.fixtureValues,

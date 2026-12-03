@@ -992,7 +992,9 @@ export default function LookEditorLayout({
         latestEditsRef.current.look?.id === look.id
           ? latestEditsRef.current
           : editsAtClick;
-      const { localFixtureValues, activeChannels, removedFixtureIds } = sent;
+      const { localFixtureValues, removedFixtureIds } = sent;
+      // Not the newest switches: they are locked now, and a reload resets them
+      const { activeChannels } = editsAtClick;
 
       // Build updated fixture values from current local state
       const fixtureValuesMap = new Map<string, FixtureChannelValues>();

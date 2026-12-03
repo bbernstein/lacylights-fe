@@ -581,6 +581,35 @@ describe('ChannelListEditor save, inside the real LookEditorLayout', () => {
       }
     );
 
+    /** Main sets all switches back to the stored ones when one of these happens. */
+    const SWITCH_RESETS = [
+      { reset: 'adding a fixture', makeChange: addF3, fixtures: [fx('f1', 10), F2, F3] },
+      { reset: 'removing a fixture', makeChange: () => remove('f2'), fixtures: [fx('f1', 10)] },
+      {
+        reset: 'a reload, because someone else moved a fixture',
+        makeChange: () =>
+          server.client.cache.modify({ id: 'FixtureInstance:f1', fields: { layoutX: () => 500 } }),
+        fixtures: [fx('f1', 10), F2],
+      },
+    ];
+    it.each(SAVES.flatMap((save) => SWITCH_RESETS.map((reset) => ({ ...save, ...reset }))))(
+      'a switch turned off before a $editor save stays off in what is sent, after $reset during the check',
+      async ({ saveIt, makeChange, fixtures }) => {
+        await renderEditor();
+        fireEvent.click(f1Switch(1));
+        await changeDuring('check', async () => {
+          makeChange();
+          await settle();
+          expect(f1Switch(1).checked).toBe(true); // otherwise there was no reset
+        }, saveIt);
+        await waitForSaves(1);
+        expect(server.updateCalls[0].input.fixtureValues).toEqual(fixtures);
+        expect(f1Switch(1).checked).toBe(false); // the reload shows what was saved
+        expectNoMessage();
+        expectNoMessage(PARENT_MESSAGE);
+      }
+    );
+
     it.each([
       ['two clicks', clickListSave],
       ['two submits', submit],
