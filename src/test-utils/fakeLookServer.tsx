@@ -23,7 +23,7 @@ export interface FakeLookServer {
   deleteFixture(id: string): void;
   /** Add a fixture to the project, as another user would. */
   addFixture(id: string): void;
-  /** Delete these when updateLook arrives, after the pre-filter ran (the race). */
+  /** Delete these when the next updateLook or createLook arrives, after the check (the race). */
   deleteFixturesOnNextUpdate(ids: string[]): void;
   /** Undo a deletion as the server does: the fixture and its look values are back. */
   restoreToLook(id: string): void;
@@ -39,11 +39,13 @@ export interface FakeLookServer {
   getLookDelayMs: number;
   /** Answer GetProjectFixtureIds this much later, as a slow network does. */
   fixtureIdsDelayMs: number;
-  /** Answer UpdateLook this much later, as a slow network does. */
+  /** Answer UpdateLook and CreateLook this much later, as a slow network does. */
   updateDelayMs: number;
-  /** Reject the next updateLook with this GraphQL error text. */
+  /** Reject the next updateLook or createLook with this GraphQL error text. */
   nextUpdateError: string | null;
   updateCalls: Array<{ id: string; input: Record<string, unknown> }>;
+  /** The inputs of all createLook calls. */
+  createCalls: Array<Record<string, unknown>>;
   counts: { getLook: number; fixtureIds: number };
 }
 
@@ -184,7 +186,8 @@ export function createFakeLookServer(): FakeLookServer {
     })),
   });
 
-  const updateLook = (input: Record<string, unknown>): string | null => {
+  /** The error text if the server refuses this updateLook or createLook. */
+  const refuseSave = (input: Record<string, unknown>): string | null => {
     fixturesToDeleteOnUpdate.forEach(deleteFixture);
     fixturesToDeleteOnUpdate = [];
 
@@ -197,7 +200,14 @@ export function createFakeLookServer(): FakeLookServer {
     const values = input.fixtureValues as FixtureValuesInput[] | undefined;
     // Like the real server: one unknown fixture rejects the whole save.
     if (values?.some((value) => !fixtures.has(value.fixtureId))) return GO_FOREIGN_KEY_ERROR;
+    return null;
+  };
 
+  const updateLook = (input: Record<string, unknown>): string | null => {
+    const refusal = refuseSave(input);
+    if (refusal) return refusal;
+
+    const values = input.fixtureValues as FixtureValuesInput[] | undefined;
     if (typeof input.name === 'string') look.name = input.name;
     if (typeof input.description === 'string') look.description = input.description;
     if (values) look.values = values.map(createLookValue);
@@ -235,6 +245,13 @@ export function createFakeLookServer(): FakeLookServer {
         if (message) return { data: null, errors: [new GraphQLError(message)] };
         return reply({ updateLook: lookData() });
       }
+      case 'CreateLook': {
+        const { input } = JSON.parse(JSON.stringify(variables));
+        server.createCalls.push(input);
+        const message = refuseSave(input);
+        if (message) return { data: null, errors: [new GraphQLError(message)] };
+        return reply({ createLook: { ...lookData(), id: 'look-2', fixtureValues: [] } });
+      }
       case 'ActivateLook':
         return reply({ setLookLive: true });
       case 'StartPreviewSession':
@@ -260,7 +277,7 @@ export function createFakeLookServer(): FakeLookServer {
   const delayMs = (operationName: string) => {
     if (operationName === 'GetLook') return server.getLookDelayMs;
     if (operationName === 'GetProjectFixtureIds') return server.fixtureIdsDelayMs;
-    if (operationName === 'UpdateLook') return server.updateDelayMs;
+    if (operationName === 'UpdateLook' || operationName === 'CreateLook') return server.updateDelayMs;
     return 0;
   };
 
@@ -305,6 +322,7 @@ export function createFakeLookServer(): FakeLookServer {
     updateDelayMs: 0,
     nextUpdateError: null,
     updateCalls: [],
+    createCalls: [],
     counts: { getLook: 0, fixtureIds: 0 },
   };
   return server;
