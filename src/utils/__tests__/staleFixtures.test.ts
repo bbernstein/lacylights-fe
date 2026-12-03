@@ -3,6 +3,9 @@ import { GraphQLError } from 'graphql';
 import { GET_PROJECT_FIXTURE_IDS } from '@/graphql/fixtures';
 import { GET_LOOK } from '@/graphql/looks';
 import {
+  DELETED_FIXTURES_ERROR,
+  DELETED_FIXTURES_NOTICE,
+  RELOAD_FAILED_ERROR,
   STALE_FIXTURES_ERROR,
   STALE_FIXTURES_NOTICE,
   fetchProjectFixtureIds,
@@ -13,6 +16,7 @@ import {
   findRestoredValues,
   getSaveErrorMessage,
   isMissingFixtureError,
+  leaveOutDeletedFixtures,
   splitByCurrentFixtures,
   withoutDeletedFixtures,
 } from '../staleFixtures';
@@ -45,6 +49,18 @@ const lookReply = (...ids: string[]) =>
 describe('staleFixtures', () => {
   describe('messages', () => {
     it('uses the agreed wording', () => {
+      expect(DELETED_FIXTURES_NOTICE).toBe(
+        'Some fixtures were deleted elsewhere, so they were left out of this save.'
+      );
+      expect(DELETED_FIXTURES_ERROR).toBe(
+        'The look was not saved: a fixture may have been deleted elsewhere. Your edits are kept. Save again.'
+      );
+      expect(RELOAD_FAILED_ERROR).toBe(
+        'The look was saved, but could not be loaded again. Fixtures that were deleted elsewhere were left out.'
+      );
+    });
+
+    it('keeps the old wording until the editors use the new texts', () => {
       expect(STALE_FIXTURES_ERROR).toBe(
         'Some fixtures in this look were deleted elsewhere; they were removed — save again'
       );
@@ -81,6 +97,60 @@ describe('staleFixtures', () => {
       expect(splitByCurrentFixtures([f3, f2, f1], new Set(['f1', 'f3']))).toEqual({
         kept: [f3, f1],
         droppedIds: ['f2'],
+      });
+    });
+  });
+
+  describe('leaveOutDeletedFixtures', () => {
+    const f1 = { fixtureId: 'f1', channels: [{ offset: 0, value: 10 }] };
+    const f2 = { fixtureId: 'f2', channels: [{ offset: 0, value: 20 }] };
+    const f3 = { fixtureId: 'f3', channels: [] };
+
+    it.each([
+      ['sends everything if every fixture exists', ['f1', 'f2', 'f3'], [], [f3, f1, f2], []],
+      ['leaves out a deleted fixture and keeps the order', ['f1', 'f3'], [], [f3, f1], ['f2']],
+      ['sends everything if the check failed', null, [], [f3, f1, f2], []],
+      ['sends everything if the check failed after a removal', null, ['f4'], [f3, f1, f2], []],
+      ['does not touch the look if all fixtures are gone', [], [], undefined, ['f3', 'f1', 'f2']],
+      [
+        'sends an empty list if the user removed a fixture that still exists',
+        ['f4'],
+        ['f4'],
+        [],
+        ['f3', 'f1', 'f2'],
+      ],
+      [
+        'does not touch the look if the fixture that the user removed is gone too',
+        ['f9'],
+        ['f4'],
+        undefined,
+        ['f3', 'f1', 'f2'],
+      ],
+      [
+        'needs only one removed fixture that still exists',
+        ['f5'],
+        ['f4', 'f5'],
+        [],
+        ['f3', 'f1', 'f2'],
+      ],
+    ])('%s', (_label, currentIds, removed, fixtureValues, droppedIds) => {
+      expect(
+        leaveOutDeletedFixtures(
+          [f3, f1, f2],
+          currentIds && new Set(currentIds),
+          new Set<string>(removed)
+        )
+      ).toEqual({ fixtureValues, droppedIds });
+    });
+
+    it.each([
+      ['the project has fixtures', new Set(['f1'])],
+      ['the project has no fixtures', new Set<string>()],
+      ['the check failed', null],
+    ])('sends an empty list as it is if %s', (_label, currentIds) => {
+      expect(leaveOutDeletedFixtures([], currentIds, new Set())).toEqual({
+        fixtureValues: [],
+        droppedIds: [],
       });
     });
   });
@@ -270,6 +340,13 @@ describe('staleFixtures', () => {
   });
 
   describe('getSaveErrorMessage', () => {
+    it.each([FK_ERROR, NOT_FOUND_ERROR])('explains a deleted fixture: %s', (message) => {
+      expect(getSaveErrorMessage(new Error(message))).toBe(DELETED_FIXTURES_ERROR);
+      expect(
+        getSaveErrorMessage(new ApolloError({ graphQLErrors: [new GraphQLError(message)] }))
+      ).toBe(DELETED_FIXTURES_ERROR);
+    });
+
     it('prefers the first GraphQL error', () => {
       const error = new ApolloError({
         graphQLErrors: [new GraphQLError('first'), new GraphQLError('second')],
@@ -306,7 +383,8 @@ describe('staleFixtures', () => {
       expect(query).toHaveBeenCalledWith({
         query: GET_PROJECT_FIXTURE_IDS,
         variables: { projectId: 'p1' },
-        fetchPolicy: 'network-only',
+        fetchPolicy: 'no-cache',
+        context: { queryDeduplication: false },
       });
     });
 
@@ -357,7 +435,8 @@ describe('staleFixtures', () => {
       expect(query).toHaveBeenCalledWith({
         query: GET_PROJECT_FIXTURE_IDS,
         variables: { projectId: 'p1' },
-        fetchPolicy: 'network-only',
+        fetchPolicy: 'no-cache',
+        context: { queryDeduplication: false },
       });
     });
 

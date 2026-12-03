@@ -7,6 +7,18 @@ import { GET_LOOK } from '@/graphql/looks';
  * elsewhere (another tab, another user, undo). Used by both look editors.
  */
 
+/** The save worked, but left out deleted fixtures. */
+export const DELETED_FIXTURES_NOTICE =
+  'Some fixtures were deleted elsewhere, so they were left out of this save.';
+
+/** The server rejected the save, probably because of a deleted fixture. */
+export const DELETED_FIXTURES_ERROR =
+  'The look was not saved: a fixture may have been deleted elsewhere. Your edits are kept. Save again.';
+
+/** The save worked, but the saved look could not be loaded. */
+export const RELOAD_FAILED_ERROR =
+  'The look was saved, but could not be loaded again. Fixtures that were deleted elsewhere were left out.';
+
 /** Shown after the server rejected a save because of deleted fixtures. */
 export const STALE_FIXTURES_ERROR =
   'Some fixtures in this look were deleted elsewhere; they were removed — save again';
@@ -21,8 +33,7 @@ const DEFAULT_SAVE_ERROR = 'Failed to save look';
  * Server texts that can mean "this look refers to a fixture that no longer exists".
  * lacylights-go sends "failed to update look and replace its fixture values: ...
  * FOREIGN KEY constraint failed ..." today, and "fixture not found: <id>" later
- * (lacylights-go#142). Another cause with the same text is harmless: the recovery
- * then finds no deleted fixture and the server's text is shown.
+ * (lacylights-go#142).
  */
 const MISSING_FIXTURE_PATTERNS = [/FOREIGN KEY constraint failed/i, /fixture not found/i];
 
@@ -57,6 +68,7 @@ export function isMissingFixtureError(error: unknown): boolean {
 
 /** Text to show the user for a failed save. */
 export function getSaveErrorMessage(error: unknown): string {
+  if (isMissingFixtureError(error)) return DELETED_FIXTURES_ERROR;
   const { message, graphQLErrors, networkError } = toErrorParts(error);
   const graphQLMessage = graphQLErrors?.[0]?.message;
   if (graphQLMessage) return graphQLMessage;
@@ -79,7 +91,9 @@ export async function fetchProjectFixtureIds(
     }>({
       query: GET_PROJECT_FIXTURE_IDS,
       variables: { projectId },
-      fetchPolicy: 'network-only',
+      fetchPolicy: 'no-cache',
+      // Never share the answer of a check that started earlier.
+      context: { queryDeduplication: false },
     });
     if (!data?.project) return null;
     return new Set(data.project.fixtures.map((fixture) => fixture.id));
@@ -107,6 +121,23 @@ export function splitByCurrentFixtures<T extends { fixtureId: string }>(
     }
   }
   return { kept, droppedIds };
+}
+
+/**
+ * The fixture values to send: those whose fixture still exists, in the same order.
+ * `undefined` means "do not touch the look's values": leaving out deleted fixtures
+ * must never be the only reason why a save empties a look. If the user removed a
+ * fixture that still exists, an empty look is what they asked for.
+ */
+export function leaveOutDeletedFixtures<T extends { fixtureId: string }>(
+  values: readonly T[],
+  currentIds: Set<string> | null,
+  removedByUser: ReadonlySet<string>
+): { fixtureValues: T[] | undefined; droppedIds: string[] } {
+  const { kept, droppedIds } = splitByCurrentFixtures(values, currentIds);
+  const userEmptiedLook = Array.from(removedByUser).some((id) => currentIds?.has(id));
+  const onlyDeletedLeft = kept.length === 0 && droppedIds.length > 0 && !userEmptiedLook;
+  return { fixtureValues: onlyDeletedLeft ? undefined : kept, droppedIds };
 }
 
 /** The parts of a look's fixture value that are needed to detect edits. */

@@ -39,6 +39,8 @@ export interface FakeLookServer {
   getLookDelayMs: number;
   /** Answer GetProjectFixtureIds this much later, as a slow network does. */
   fixtureIdsDelayMs: number;
+  /** Answer UpdateLook this much later, as a slow network does. */
+  updateDelayMs: number;
   /** Reject the next updateLook with this GraphQL error text. */
   nextUpdateError: string | null;
   updateCalls: Array<{ id: string; input: Record<string, unknown> }>;
@@ -262,6 +264,7 @@ export function createFakeLookServer(): FakeLookServer {
   const delayMs = (operationName: string) => {
     if (operationName === 'GetLook') return server.getLookDelayMs;
     if (operationName === 'GetProjectFixtureIds') return server.fixtureIdsDelayMs;
+    if (operationName === 'UpdateLook') return server.updateDelayMs;
     return 0;
   };
 
@@ -303,6 +306,7 @@ export function createFakeLookServer(): FakeLookServer {
     failNextGetLook: false,
     getLookDelayMs: 0,
     fixtureIdsDelayMs: 0,
+    updateDelayMs: 0,
     nextUpdateError: null,
     updateCalls: [],
     counts: { getLook: 0, fixtureIds: 0 },

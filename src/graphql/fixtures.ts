@@ -223,7 +223,7 @@ export const GET_PROJECT_FIXTURES = gql`
   }
 `;
 
-// IDs only: cheap enough to run before every look save.
+/** IDs only: cheap enough to run before every look save. */
 export const GET_PROJECT_FIXTURE_IDS = gql`
   query GetProjectFixtureIds($projectId: ID!) {
     project(id: $projectId) {

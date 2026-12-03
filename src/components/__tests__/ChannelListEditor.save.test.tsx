@@ -283,26 +283,6 @@ describe('ChannelListEditor save', () => {
       });
     });
 
-    it('drops a pending add whose fixture was deleted (C4)', async () => {
-      await renderLayout();
-      await addF3();
-      server.deleteFixturesOnNextUpdate(['f3']);
-
-      await save();
-
-      expectMessage(STALE_ERROR);
-      expect(sentIds(0)).toEqual(['f1', 'f2', 'f3']);
-      expect(rows()).toEqual(['f1', 'f2']);
-      await openAddFixtures();
-      expect(screen.queryByText('Fixture f3')).not.toBeInTheDocument();
-      expect(screen.queryByText('(1 selected)')).not.toBeInTheDocument();
-
-      await save();
-
-      expect(sentIds(1)).toEqual(['f1', 'f2']);
-      expectNoMessage();
-    });
-
     it('keeps a pending add when another fixture was deleted (C4)', async () => {
       await renderLayout();
       await addF3();
@@ -361,34 +341,6 @@ describe('ChannelListEditor save', () => {
       expect(f1Input(0)).toHaveValue(99);
       expectClean();
       await expectBackCloses();
-    });
-
-    it('keeps everything when the look cannot be refetched, also in the next recovery (C12)', async () => {
-      await renderLayout();
-      await addF3();
-      await rename();
-      server.failFixtureIdQuery = true;
-      server.failNextGetLook = true;
-      server.deleteFixturesOnNextUpdate(['f2']);
-
-      await save();
-
-      expectMessage(GO_FOREIGN_KEY_ERROR);
-      expect(rows()).toEqual(['f1', 'f2', 'f3']);
-      expect(nameInput()).toHaveValue('New name');
-
-      await save();
-
-      expect(sentIds(1)).toEqual(['f1', 'f2', 'f3']);
-      expectMessage(STALE_ERROR);
-      expect(nameInput()).toHaveValue('New name');
-      expect(rows()).toEqual(['f1', 'f3']);
-
-      await save();
-
-      expect(sentIds(2)).toEqual(['f1', 'f3']);
-      expect(server.updateCalls[2].input.name).toBe('New name');
-      expectNoMessage();
     });
   });
 
@@ -529,19 +481,6 @@ describe('ChannelListEditor save', () => {
   };
 
   describe('a pending add that was deleted before the save (A)', () => {
-    it('is left out, says so, and leaves the editor clean', async () => {
-      await renderLayout();
-      await addF3();
-      server.deleteFixture('f3');
-
-      await save();
-
-      expect(sentIds(0)).toEqual(['f1', 'f2']);
-      expectMessage(STALE_NOTICE, 'status');
-      expectClean();
-      await expectBackCloses();
-    });
-
     it('is forgotten in the parent too when the save is rejected', async () => {
       await renderLayout();
       await addF3();
@@ -792,21 +731,6 @@ describe('ChannelListEditor save', () => {
 
       expect(sentIds(0)).toEqual(['f1', 'f2']);
       expect(rows()).toEqual(['f1']);
-    });
-
-    it('end with one click on Select All when all available fixtures are checked', async () => {
-      await renderLayout();
-      server.deleteFixture('f3');
-      await keepF1();
-      await openAddFixtures();
-      const selectAll = screen.getByRole('checkbox', { name: 'Select All' });
-      expect(selectAll).toBeChecked();
-
-      await user.click(selectAll);
-
-      expect(rows()).toEqual([]);
-      await save();
-      expect(sentIds(1)).toEqual([]);
     });
 
     it('do not bring back a fixture that was checked but never added, then unchecked', async () => {

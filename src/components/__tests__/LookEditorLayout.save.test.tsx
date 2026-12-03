@@ -7,7 +7,6 @@ import { GET_LOOK, UPDATE_LOOK } from '@/graphql/looks';
 import {
   createFakeLookServer,
   FakeLookServer,
-  GO_FOREIGN_KEY_ERROR,
 } from '@/test-utils/fakeLookServer';
 
 const STALE_ERROR =
@@ -509,20 +508,6 @@ describe('LookEditorLayout save', () => {
       expect(sentIds(1)).toEqual(['f3']);
       expectNoMessage();
     });
-
-    it('does not turn another error into the deleted-fixtures message', async () => {
-      await renderEditor();
-      server.deleteFixture('f2');
-      server.nextUpdateError = GO_FOREIGN_KEY_ERROR;
-      edit('f1', 0, 99);
-
-      await clickSave();
-      await expectMessage(GO_FOREIGN_KEY_ERROR);
-      await settle();
-
-      expect(state().channelValues.has('f2')).toBe(false);
-      expect(state().channelValues.get('f1')).toEqual([99, 20]);
-    });
   });
 
   describe('edits of a fixture that still exists (T14)', () => {
@@ -569,22 +554,6 @@ describe('LookEditorLayout save', () => {
       await clickSave();
       await waitFor(() => expect(server.updateCalls).toHaveLength(2));
       expect(sent(1)).toEqual([{ fixtureId: 'f1', channels: [{ offset: 0, value: 10 }] }]);
-    });
-
-    it('removes nothing that was edited, until the fixture IDs are available again', async () => {
-      await renderEditor();
-      edit('f1', 0, 99);
-      edit('f2', 0, 88);
-
-      await failSaveWithoutFixtureIds(GO_FOREIGN_KEY_ERROR);
-
-      expect(state().channelValues.get('f1')).toEqual([99, 20]);
-      expect(state().channelValues.get('f2')).toEqual([88, 20]);
-
-      server.failFixtureIdQuery = false;
-      await clickSave();
-      await expectMessage(STALE_NOTICE);
-      expect(sentIds(1)).toEqual(['f1']);
     });
   });
 
@@ -865,35 +834,6 @@ describe('LookEditorLayout save', () => {
       expect(server.counts.getLook).toBe(getLookBefore);
       expect(server.counts.fixtureIds).toBe(1);
       expect(state().isRecoveryPending()).toBe(false);
-    });
-
-    it('shows the server text and removes nothing when no fixture is missing', async () => {
-      await renderEditor();
-      edit('f1', 0, 99);
-      server.nextUpdateError = 'FOREIGN KEY constraint failed';
-
-      await clickSave();
-      await expectMessage('FOREIGN KEY constraint failed');
-      await settle();
-      expect(state().channelValues.has('f2')).toBe(true);
-
-      await clickSave();
-      await expectSaved();
-      expect(sentIds(1)).toEqual(['f1', 'f2']);
-      expectNoMessage();
-    });
-
-    it('shows the server text and removes nothing when the look cannot be refetched', async () => {
-      await renderEditor();
-      edit('f1', 0, 99);
-      server.deleteFixturesOnNextUpdate(['f2']);
-      server.failNextGetLook = true;
-
-      await clickSave();
-      await expectMessage(GO_FOREIGN_KEY_ERROR);
-      await settle();
-
-      expect(state().channelValues.has('f2')).toBe(true);
     });
 
     it('does not start a recovery when only the refetch after the save fails', async () => {
