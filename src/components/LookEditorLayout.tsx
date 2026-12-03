@@ -406,6 +406,8 @@ export default function LookEditorLayout({
       if (localFixtureValues.size === 0) {
         const values = new Map<string, number[]>();
         look.fixtureValues.forEach((fv: FixtureValue) => {
+          // Otherwise a later save could take it for a fixture to add
+          if (removedFixtureIds.has(fv.fixture.id)) return;
           const channelCount = fv.fixture.channels?.length || 0;
           values.set(
             fv.fixture.id,

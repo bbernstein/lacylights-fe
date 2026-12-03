@@ -459,6 +459,60 @@ describe('LookEditorLayout save', () => {
       expect(state().channelValues.get('f1')).not.toEqual([99, 5]);
     });
 
+    describe('fixtures that were removed before do not come back', () => {
+      const removeAll = () => ['f1', 'f2'].forEach(remove);
+      const removeAllAndAddF3 = () => {
+        removeAll();
+        addF3();
+      };
+      const editF3 = () => edit('f3', 0, 7);
+      const removeF2 = () => remove('f2');
+      const restoreF1 = () =>
+        act(() => {
+          state().onUnremoveFixture('f1');
+          [10, 20].forEach((value, channel) => state().onChannelValueChangeNoUndo('f1', channel, value));
+        });
+
+      it.each(
+        (['save', 'reload'] as const).flatMap((phase) => [
+          { phase, name: 'all, then add', before: removeAll, during: addF3, next: [fx('f3', 0, 0)] },
+          { phase, name: 'all, add, then edit', before: removeAllAndAddF3, during: editF3, next: [fx('f3', 7, 0)] },
+          { phase, name: 'one, then the last', before: () => remove('f1'), during: removeF2, next: [] },
+          { phase, name: 'all, then undo one', before: removeAll, during: restoreF1, next: [F1] },
+        ])
+      )('$name during the $phase', async ({ phase, before, during, next }) => {
+        await renderEditor();
+        before();
+        await changeDuring(phase, during);
+        await save();
+        expectSent(1, ...next);
+        expectNoMessage();
+      });
+
+      it('after a failed reload', async () => {
+        await renderEditor();
+        removeAll();
+        server.failNextGetLook = true;
+        await save();
+        expectMessage(RELOAD_ERROR);
+        addF3();
+        await save();
+        expectSent(0);
+        expectSent(1, fx('f3', 0, 0));
+      });
+
+      it('after Discard', async () => {
+        await renderEditor();
+        remove('f1');
+        click('Looks');
+        clickInDialog('discard');
+        await settle();
+        await changeDuring('save', () => edit('f2', 0, 7), pressDock);
+        await save();
+        expectSent(1, fx('f2', 7, 20));
+      });
+    });
+
     it.each(PHASES)('a switch and paste do nothing during the %s', async (phase) => {
       await renderEditor();
       edit('f1', 0, 99);
