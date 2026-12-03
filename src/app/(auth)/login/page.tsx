@@ -6,6 +6,20 @@ import { useAuth } from '@/contexts/AuthContext';
 import LoginForm from '@/components/auth/LoginForm';
 
 /**
+ * The page to open after a sign-in: the wanted page, or home if that is not a
+ * page of this app. Compares the parsed origin, as the browser would open it.
+ */
+function getRedirectTarget(wanted: string | null): string {
+  try {
+    const { origin } = window.location;
+    if (wanted?.startsWith('/') && new URL(wanted, origin).origin === origin) return wanted;
+  } catch {
+    // Not a valid URL
+  }
+  return '/';
+}
+
+/**
  * Login page component.
  * Redirects to home if already authenticated or if auth is disabled.
  */
@@ -14,10 +28,7 @@ export default function LoginPage() {
   const searchParams = useSearchParams();
   const { isAuthenticated, isAuthEnabled, isLoading, isDeviceAuth, deviceName } = useAuth();
 
-  // Get redirect URL from query params or default to home.
-  // Only allow relative paths starting with '/' to prevent open redirects.
-  const rawRedirect = searchParams.get('redirect') || '/';
-  const redirectTo = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/';
+  const redirectTo = getRedirectTarget(searchParams.get('redirect'));
 
   // Device-auth users redirected here by middleware (indicated by ?redirect param)
   // should be sent to their destination since they're authenticated at device level.

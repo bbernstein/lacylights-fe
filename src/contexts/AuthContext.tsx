@@ -7,6 +7,7 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
 } from 'react';
 import { useLazyQuery, useMutation, useApolloClient } from '@apollo/client';
 import {
@@ -15,7 +16,6 @@ import {
   LOGIN,
   LOGOUT,
   LOGOUT_ALL,
-  REFRESH_TOKEN,
   REGISTER,
   CHECK_DEVICE_AUTHORIZATION,
 } from '@/graphql/auth';
@@ -27,14 +27,29 @@ import type {
   UserGroup,
 } from '@/types/auth';
 import { UserRole } from '@/types';
+import { loginUrlForCurrentPage, useLoginRenewal } from '@/hooks/useLoginRenewal';
+import { isServerAuthOff, renewLogin, setServerAuthOff } from '@/lib/auth-renewal';
+import {
+  ACCESS_TOKEN_KEY,
+  clearDeviceAuthCookie,
+  clearTokens,
+  getAccessToken,
+  getRefreshToken,
+  getTokenOwner,
+  setDeviceAuthCookie,
+  setSessionCookie,
+  storeTokens,
+} from '@/lib/auth-storage';
 import { getOrCreateDeviceId } from '@/lib/device';
+import { openPage, reloadPage } from '@/lib/page-load';
 
-// Storage keys
-const ACCESS_TOKEN_KEY = 'token';
-const REFRESH_TOKEN_KEY = 'refreshToken';
+// Cookie name
 const AUTH_ENABLED_COOKIE = 'lacylights_auth_enabled';
-const AUTH_TOKEN_COOKIE = 'lacylights_token';
-const DEVICE_AUTH_COOKIE = 'lacylights_device_auth';
+
+/** How often a page that waits for the server asks again. */
+const WAITING_CHECK_MS = 5_000;
+/** How long such a page waits for an answer before it gives up and asks again. */
+const WAITING_TIMEOUT_MS = 30_000;
 
 /**
  * Authentication context for managing user sessions.
@@ -66,103 +81,6 @@ function clearAuthEnabledCookie(): void {
     if (typeof document !== 'undefined') {
       // Clear by setting expiration in the past
       document.cookie = `${AUTH_ENABLED_COOKIE}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
-    }
-  } catch {
-    // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Sets a session indicator cookie so middleware can detect authenticated state.
- * This is NOT the actual JWT - just a flag that a session exists.
- * The actual token is stored in localStorage for API requests.
- */
-function setSessionCookie(): void {
-  try {
-    if (typeof document !== 'undefined') {
-      // Set a session cookie (expires when browser closes or after 7 days)
-      const expires = new Date();
-      expires.setDate(expires.getDate() + 7);
-      document.cookie = `${AUTH_TOKEN_COOKIE}=1; path=/; SameSite=Lax; expires=${expires.toUTCString()}`;
-    }
-  } catch {
-    // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Clears the session indicator cookie.
- */
-function clearSessionCookie(): void {
-  try {
-    if (typeof document !== 'undefined') {
-      document.cookie = `${AUTH_TOKEN_COOKIE}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
-    }
-  } catch {
-    // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Stores tokens in localStorage and sets a session cookie for middleware.
- * In future, these could be migrated to HTTP-only cookies set by the server.
- */
-function storeTokens(accessToken: string, refreshToken: string): void {
-  try {
-    localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
-    localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-    // Set session cookie so middleware knows we're authenticated
-    setSessionCookie();
-  } catch {
-    // localStorage may not be available (SSR, privacy mode, etc.)
-  }
-}
-
-/**
- * Clears tokens from localStorage and the session cookie.
- */
-function clearTokens(): void {
-  try {
-    localStorage.removeItem(ACCESS_TOKEN_KEY);
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
-    // Clear session cookie
-    clearSessionCookie();
-  } catch {
-    // localStorage may not be available
-  }
-}
-
-/**
- * Gets the refresh token from localStorage.
- */
-function getRefreshToken(): string | null {
-  try {
-    return localStorage.getItem(REFRESH_TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Sets a cookie to indicate device-level authentication for middleware.
- */
-function setDeviceAuthCookie(): void {
-  try {
-    if (typeof document !== 'undefined') {
-      document.cookie = `${DEVICE_AUTH_COOKIE}=1; path=/; SameSite=Lax`;
-    }
-  } catch {
-    // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Clears the device auth cookie.
- */
-function clearDeviceAuthCookie(): void {
-  try {
-    if (typeof document !== 'undefined') {
-      document.cookie = `${DEVICE_AUTH_COOKIE}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
     }
   } catch {
     // Cookie operations may fail in some environments
@@ -237,6 +155,13 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [isDeviceAuth, setIsDeviceAuth] = useState(false);
   const [deviceName, setDeviceName] = useState<string | null>(null);
 
+  /** Whether this page is about to be replaced by a full page load. */
+  const [isLeaving, setIsLeaving] = useState(false);
+  const isLeavingNow = useRef(false);
+
+  /** The signed-in user on this page. A device user does not count. */
+  const signedInUserId = user && !isDeviceAuth ? user.id : null;
+
   // GraphQL queries and mutations
   const [checkAuthEnabled] = useLazyQuery(GET_AUTH_ENABLED, {
     fetchPolicy: 'network-only',
@@ -249,7 +174,6 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [loginMutation] = useMutation(LOGIN);
   const [logoutMutation] = useMutation(LOGOUT);
   const [logoutAllMutation] = useMutation(LOGOUT_ALL);
-  const [refreshTokenMutation] = useMutation(REFRESH_TOKEN);
   const [registerMutation] = useMutation(REGISTER);
 
   /**
@@ -290,6 +214,18 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, [apolloClient]);
 
   /**
+   * Loads the signed-in user. Returns null if there is none or the request failed.
+   */
+  const loadUser = useCallback(async (): Promise<AuthUser | null> => {
+    try {
+      const { data } = await fetchMe();
+      return data?.me ?? null;
+    } catch {
+      return null;
+    }
+  }, [fetchMe]);
+
+  /**
    * Initialize auth state on mount.
    * Checks if auth is enabled and loads current user if token exists.
    * Falls back to device auth if JWT auth fails.
@@ -301,7 +237,9 @@ export function AuthProvider({ children }: AuthProviderProps) {
       try {
         // First, check if auth is enabled
         const { data: authEnabledData } = await checkAuthEnabled();
-        const authEnabled = authEnabledData?.authEnabled ?? false;
+        const authEnabled: boolean = authEnabledData?.authEnabled ?? false;
+        // A failed check says nothing about the server
+        if (typeof authEnabledData?.authEnabled === 'boolean') setServerAuthOff(!authEnabled);
         setIsAuthEnabled(authEnabled);
         setAuthEnabledCookie(authEnabled);
 
@@ -313,77 +251,31 @@ export function AuthProvider({ children }: AuthProviderProps) {
         }
 
         // If auth is enabled and we have a token, try to get current user
-        let jwtAuthSucceeded = false;
+        let signedInUser: AuthUser | null = null;
         const token = localStorage.getItem(ACCESS_TOKEN_KEY);
         if (token) {
-          try {
-            const { data: meData } = await fetchMe();
-            if (meData?.me) {
-              setUser(meData.me);
-              // Ensure session cookie is set (may have expired between sessions)
-              setSessionCookie();
-              jwtAuthSucceeded = true;
-            } else {
-              // Token is invalid or expired, try to refresh
-              const refreshToken = getRefreshToken();
-              if (refreshToken) {
-                try {
-                  const { data: refreshData } = await refreshTokenMutation({
-                    variables: { refreshToken },
-                  });
-                  if (refreshData?.refreshToken) {
-                    storeTokens(
-                      refreshData.refreshToken.accessToken,
-                      refreshData.refreshToken.refreshToken
-                    );
-                    // Fetch full user profile after refresh
-                    const { data: refreshedMeData } = await fetchMe();
-                    if (refreshedMeData?.me) {
-                      setUser(refreshedMeData.me);
-                      jwtAuthSucceeded = true;
-                    }
-                  } else {
-                    // Refresh failed, clear tokens
-                    clearTokens();
-                  }
-                } catch {
-                  // Refresh failed, clear tokens
-                  clearTokens();
-                }
-              }
-            }
-          } catch {
-            // Token validation failed, try to refresh
-            const refreshToken = getRefreshToken();
-            if (refreshToken) {
-              try {
-                const { data: refreshData } = await refreshTokenMutation({
-                  variables: { refreshToken },
-                });
-                if (refreshData?.refreshToken) {
-                  storeTokens(
-                    refreshData.refreshToken.accessToken,
-                    refreshData.refreshToken.refreshToken
-                  );
-                  // Fetch full user profile after refresh
-                  const { data: refreshedMeData } = await fetchMe();
-                  if (refreshedMeData?.me) {
-                    setUser(refreshedMeData.me);
-                    jwtAuthSucceeded = true;
-                  }
-                } else {
-                  clearTokens();
-                }
-              } catch {
-                clearTokens();
-              }
-            }
+          signedInUser = await loadUser();
+          if (!signedInUser && getRefreshToken()) {
+            // The token may have expired. Only renewLogin decides whether the
+            // login is over, so network trouble does not sign the user out.
+            const outcome = await renewLogin();
+            if (outcome === 'renewed') signedInUser = await loadUser();
           }
         }
 
-        // If JWT auth didn't succeed, try device auth as fallback
-        if (!jwtAuthSucceeded) {
-          await tryDeviceAuth();
+        if (signedInUser) {
+          setUser(signedInUser);
+          // Ensure session cookie is set (may have expired between sessions)
+          setSessionCookie();
+        } else if (!getRefreshToken()) {
+          // If JWT auth didn't succeed, try device auth as fallback. Not while
+          // a login is stored: requests would still be sent with that login.
+          const deviceAuthSucceeded = await tryDeviceAuth();
+          // The login page is not loaded again for a sign-in on another tab
+          if (!deviceAuthSucceeded && getRefreshToken()) {
+            setUser(await loadUser());
+            setSessionCookie();
+          }
         }
       } catch (error) {
         // If we can't check auth status, assume it's disabled
@@ -397,7 +289,92 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
 
     initialize();
-  }, [checkAuthEnabled, fetchMe, refreshTokenMutation, tryDeviceAuth]);
+  }, [checkAuthEnabled, loadUser, tryDeviceAuth]);
+
+  /**
+   * Leaves this page with a full page load, because the person changed. Page
+   * load then decides what to show. The login page never leaves.
+   */
+  const leavePage = useCallback(() => {
+    const loginUrl = loginUrlForCurrentPage();
+    if (!loginUrl || isLeavingNow.current) return;
+
+    isLeavingNow.current = true;
+    setIsLeaving(true);
+    if (getRefreshToken()) reloadPage();
+    else openPage(loginUrl);
+  }, []);
+
+  /**
+   * Leaves this page if the stored login belongs to somebody else than the
+   * person on it.
+   */
+  const checkPerson = useCallback((isSignIn = false) => {
+    if (!getRefreshToken()) {
+      if (!isDeviceAuth) leavePage();
+    } else if (!signedInUserId) {
+      if (isSignIn) leavePage();
+    } else {
+      // A token that cannot be read says nothing about its owner
+      const owner = getTokenOwner(getAccessToken() ?? '');
+      if (owner && owner !== signedInUserId) leavePage();
+    }
+  }, [isDeviceAuth, signedInUserId, leavePage]);
+
+  useLoginRenewal({
+    listen: true,
+    // Not limited to isAuthEnabled: it is also false after a failed check
+    runTimer: isInitialized,
+    onEnded: checkPerson,
+    onRenewed: checkPerson,
+  });
+
+  // The login may have changed hands while the page loaded
+  useEffect(() => {
+    if (signedInUserId && getRefreshToken()) checkPerson();
+  }, [signedInUserId, checkPerson]);
+
+  // There is a login, but page load could not show its user, for example
+  // because the network was down. The page stays hidden until the server
+  // answers, so there are no edits that the next page load could lose.
+  const waitingLoginUrl =
+    isInitialized && !user && getRefreshToken() && !isServerAuthOff()
+      ? loginUrlForCurrentPage()
+      : null;
+  const isWaiting = waitingLoginUrl !== null;
+
+  useEffect(() => {
+    if (!isWaiting) return;
+
+    let stopped = false;
+    let isAsking = false;
+    const askAgain = async () => {
+      if (isAsking) return;
+      isAsking = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), WAITING_TIMEOUT_MS);
+      try {
+        const options = {
+          fetchPolicy: 'network-only',
+          context: { fetchOptions: { signal: controller.signal } },
+        } as const;
+        const { data: auth } = await apolloClient.query({ query: GET_AUTH_ENABLED, ...options });
+        const isAnswered =
+          auth.authEnabled === false ||
+          (await apolloClient.query({ query: GET_ME, ...options })).data.me;
+        if (!stopped && isAnswered) leavePage();
+      } catch {
+        // Ask again next time
+      }
+      clearTimeout(timeout);
+      isAsking = false;
+    };
+    const timer = setInterval(askAgain, WAITING_CHECK_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [isWaiting, apolloClient, leavePage]);
 
   /**
    * Login with email and password.
@@ -473,26 +450,20 @@ export function AuthProvider({ children }: AuthProviderProps) {
    * Refresh the current session.
    */
   const refresh = useCallback(async () => {
-    const refreshToken = getRefreshToken();
-    if (!refreshToken) {
+    if (!getRefreshToken()) {
       throw new Error('No refresh token available');
     }
 
-    const { data } = await refreshTokenMutation({
-      variables: { refreshToken },
-    });
-
-    if (data?.refreshToken) {
-      storeTokens(data.refreshToken.accessToken, data.refreshToken.refreshToken);
-      // Fetch full user profile after storing new tokens
-      const { data: meData } = await fetchMe();
-      if (meData?.me) {
-        setUser(meData.me);
-      }
-    } else {
+    if ((await renewLogin()) !== 'renewed') {
       throw new Error('Token refresh failed');
     }
-  }, [refreshTokenMutation, fetchMe]);
+
+    // Fetch full user profile after storing new tokens
+    const { data: meData } = await fetchMe();
+    if (meData?.me) {
+      setUser(meData.me);
+    }
+  }, [fetchMe]);
 
   /**
    * Register a new account.
@@ -572,14 +543,24 @@ export function AuthProvider({ children }: AuthProviderProps) {
   ]);
 
   // Don't render children until we've initialized
-  // This prevents flash of unauthenticated content
-  if (!isInitialized) {
+  // This prevents flash of unauthenticated content.
+  // When leaving, the old person's data must not stay on screen.
+  if (!isInitialized || isLeaving) {
     return null;
   }
 
   return (
     <AuthContext.Provider value={value}>
-      {children}
+      {waitingLoginUrl && (
+        <p className="p-8 text-center text-gray-700 dark:text-gray-300">
+          The server did not confirm your login. Trying again&hellip;{' '}
+          <a href={waitingLoginUrl} className="underline">
+            Sign in again
+          </a>
+        </p>
+      )}
+      {/* Without an answer about auth, ProjectProvider could create a project */}
+      {isWaiting ? isAuthEnabled && <div hidden>{children}</div> : children}
     </AuthContext.Provider>
   );
 }
