@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useLazyQuery, useMutation, useQuery } from '@apollo/client';
 import { GET_MANUFACTURERS, UPDATE_FIXTURE_INSTANCE, DELETE_FIXTURE_INSTANCE, GET_PROJECT_FIXTURES } from '@/graphql/fixtures';
 import { FixtureInstance } from '@/types';
@@ -9,6 +9,13 @@ import BottomSheet from './BottomSheet';
 import { useIsMobile } from '@/hooks/useMediaQuery';
 import { useFixtureModels, FixtureModelOption } from '@/hooks/useFixtureModels';
 import { useFixtureSourcePrecedence } from '@/hooks/useFixtureSourcePrecedence';
+import {
+  findCurrentMode,
+  findNextAvailableChannel,
+  findOverlappingFixture,
+  patchedFootprint,
+  PatchedFixture,
+} from '@/lib/fixtureFootprint';
 import { hasDuplicateModels, sortDefinitionsByPrecedence } from '@/lib/fixtureSources';
 import ModelOptionLabel, { SelectedModelSource } from './ModelOptionLabel';
 
@@ -17,16 +24,23 @@ interface EditFixtureModalProps {
   onClose: () => void;
   fixture: FixtureInstance | null;
   onFixtureUpdated: () => void;
+  /** The fixture's project. Falls back to `fixture.project`, which not every query returns. */
+  projectId?: string;
 }
 
-export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUpdated }: EditFixtureModalProps) {
+export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUpdated, projectId }: EditFixtureModalProps) {
   const isMobile = useIsMobile();
   const [manufacturer, setManufacturer] = useState('');
   const [model, setModel] = useState('');
   const [universe, setUniverse] = useState("1");
   const [startChannel, setStartChannel] = useState("1");
   const [selectedDefinitionId, setSelectedDefinitionId] = useState('');
-  const [selectedModeId, setSelectedModeId] = useState('');
+  // The mode the user picked ('' = "Select mode..."); null = the user has not
+  // picked a mode. Picking the fixture's current mode counts as not picked.
+  const [pickedModeId, setPickedModeId] = useState<string | null>(null);
+  // The model as it was listed when the user picked it or one of its modes.
+  // The channel checks need its size even if the list is gone by save time.
+  const [pickedModelData, setPickedModelData] = useState<FixtureModelOption | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -34,15 +48,21 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
   const [autoSelectChannel, setAutoSelectChannel] = useState(false);
 
   const [manufacturers, setManufacturers] = useState<string[]>([]);
-  const [selectedModelData, setSelectedModelData] = useState<FixtureModelOption | null>(null);
 
   // Get existing fixtures for overlap validation
+  const effectiveProjectId = projectId ?? fixture?.project?.id;
   const { data: fixturesData } = useQuery(GET_PROJECT_FIXTURES, {
-    variables: { projectId: fixture?.project?.id },
-    skip: !fixture?.project?.id,
+    variables: { projectId: effectiveProjectId },
+    skip: !fixture || !effectiveProjectId,
   });
 
-  const existingFixtures = (fixturesData?.project?.fixtures || []).filter((f: { id: string }) => f.id !== fixture?.id);
+  const existingFixtures = useMemo<PatchedFixture[]>(
+    () =>
+      (fixturesData?.project?.fixtures ?? []).filter(
+        (existing: PatchedFixture) => existing.id !== fixture?.id,
+      ),
+    [fixturesData, fixture?.id],
+  );
 
   const [getManufacturers, { loading: loadingManufacturers }] = useLazyQuery(GET_MANUFACTURERS, {
     onCompleted: (data) => {
@@ -53,17 +73,7 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     },
   });
 
-  const { loadModels: getModels, models: loadedModels, loading: loadingModels } = useFixtureModels({
-    onCompleted: (definitions) => {
-      // If we're editing a fixture and this is for the current manufacturer, set the model data
-      if (fixture && manufacturer === fixture.manufacturer) {
-        const currentModel = definitions.find((def) => def.id === fixture.definitionId);
-        if (currentModel) {
-          setSelectedModelData(currentModel);
-        }
-      }
-    },
-  });
+  const { loadModels: getModels, models: loadedModels, loading: loadingModels } = useFixtureModels();
 
   // Same-model definitions (one per source) are listed in source precedence
   // order; selecting by model name picks the preferred one. The fixture's own
@@ -74,6 +84,23 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     () => sortDefinitionsByPrecedence(loadedModels, precedence),
     [loadedModels, precedence],
   );
+
+  const selectedModelData = useMemo<FixtureModelOption | null>(
+    () => loadedModels.find((m) => m.id === selectedDefinitionId) ?? null,
+    [loadedModels, selectedDefinitionId],
+  );
+  const definitionChanged = !!fixture && selectedDefinitionId !== fixture.definitionId;
+  const currentMode = useMemo(
+    () =>
+      fixture && selectedModelData && !definitionChanged
+        ? findCurrentMode(selectedModelData.modes, fixture)
+        : undefined,
+    [fixture, selectedModelData, definitionChanged],
+  );
+  const selectedModeId = pickedModeId ?? currentMode?.id ?? '';
+  // Only a user pick changes the mode; a model list that is still loading,
+  // failed or reloaded does not.
+  const modeChanged = pickedModeId !== null;
 
   const [updateFixture, { loading: updating }] = useMutation(UPDATE_FIXTURE_INSTANCE, {
     onCompleted: () => {
@@ -105,8 +132,8 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       setUniverse(fixture.universe.toString());
       setStartChannel(fixture.startChannel.toString());
       setSelectedDefinitionId(fixture.definitionId);
-      // Note: modeId not needed with flattened structure
-      
+      setPickedModeId(null);
+
       // Load models for the manufacturer
       getModels({ variables: { manufacturer: fixture.manufacturer } });
       
@@ -121,20 +148,9 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       // Reset model selection when changing to a different manufacturer
       setModel('');
       setSelectedDefinitionId('');
-      setSelectedModeId('');
-      setSelectedModelData(null);
+      setPickedModeId(null);
     }
   }, [manufacturer, getModels, fixture]);
-
-  // Set selectedModelData when models are loaded and we have a fixture
-  useEffect(() => {
-    if (fixture && loadedModels.length > 0) {
-      const currentModel = loadedModels.find(m => m.id === fixture.definitionId);
-      if (currentModel) {
-        setSelectedModelData(currentModel);
-      }
-    }
-  }, [loadedModels, fixture]);
 
   const handleManufacturerSearch = (search: string) => {
     if (search) {
@@ -156,77 +172,36 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     setModel(modelName);
     if (selectedModel) {
       setSelectedDefinitionId(selectedModel.id);
-      setSelectedModelData(selectedModel);
-      setSelectedModeId('');
+      setPickedModeId(null);
+      setPickedModelData(selectedModel);
     }
   };
 
   const handleModeSelect = (modeId: string) => {
-    setSelectedModeId(modeId);
+    // Compare now, not on save: the model list may be gone by then.
+    setPickedModeId(modeId === (currentMode?.id ?? '') ? null : modeId);
+    setPickedModelData(selectedModelData);
   };
 
-  // Get channel count for the selected mode
-  const getSelectedModeChannelCount = useCallback(() => {
-    if (!selectedModelData || !selectedModeId) return 1;
-    const mode = selectedModelData.modes.find((m) => m.id === selectedModeId);
-    return mode?.channelCount || 1;
-  }, [selectedModelData, selectedModeId]);
-
-  // Check if a channel range overlaps with existing fixtures
-  const checkChannelOverlap = (univ: number, start: number) => {
-    const channelCount = getSelectedModeChannelCount();
-    const end = start + channelCount - 1;
-
-    for (const existingFixture of existingFixtures) {
-      if (existingFixture.universe === univ) {
-        const fixtureChannelCount = existingFixture.mode?.channelCount || 1;
-        const fixtureEnd = existingFixture.startChannel + fixtureChannelCount - 1;
-        
-        // Check if ranges overlap
-        if (start <= fixtureEnd && end >= existingFixture.startChannel) {
-          return existingFixture;
-        }
-      }
+  // How many channels the fixture will use once saved, as far as the given
+  // model's modes can tell.
+  const footprintFor = (modelData: FixtureModelOption | null) => {
+    if (!definitionChanged && !modeChanged) {
+      return fixture?.channelCount || currentMode?.channelCount || 1;
     }
-    return null;
+    const modes = modelData?.modes ?? [];
+    const selectedMode = modes.find((mode) => mode.id === selectedModeId);
+    if (selectedMode) return selectedMode.channelCount || 1;
+    // With no mode the fixture uses the definition's own channels. The model
+    // list doesn't say how many there are; the longest mode is a best estimate.
+    const largestMode = Math.max(0, ...modes.map((mode) => mode.channelCount));
+    return largestMode || (definitionChanged ? 0 : fixture?.channelCount) || 1;
   };
 
-  // Find next available channel that can fit the fixture
-  const findNextAvailableChannel = useCallback((univ: number, channelCount: number) => {
-    const fixturesInUniverse = existingFixtures
-      .filter((f: { universe: number }) => f.universe === univ)
-      .sort((a: { startChannel: number }, b: { startChannel: number }) => a.startChannel - b.startChannel);
-
-    // Check if we can start at channel 1
-    if (fixturesInUniverse.length === 0 || fixturesInUniverse[0].startChannel > channelCount) {
-      return 1;
-    }
-
-    // Check gaps between fixtures
-    for (let i = 0; i < fixturesInUniverse.length; i++) {
-      const currentFixture = fixturesInUniverse[i];
-      const currentEnd = currentFixture.startChannel + (currentFixture.mode?.channelCount || 1) - 1;
-      
-      // Check if there's space after this fixture
-      const nextStart = currentEnd + 1;
-      
-      if (i === fixturesInUniverse.length - 1) {
-        // Last fixture, check if there's room after it
-        if (nextStart + channelCount - 1 <= 512) {
-          return nextStart;
-        }
-      } else {
-        // Check gap to next fixture
-        const nextFixture = fixturesInUniverse[i + 1];
-        if (nextStart + channelCount - 1 < nextFixture.startChannel) {
-          return nextStart;
-        }
-      }
-    }
-
-    // No space found in this universe
-    return -1;
-  }, [existingFixtures]);
+  const listedFootprint = footprintFor(selectedModelData);
+  // If the model list is gone, use the size seen when the user picked: the
+  // listed footprint can be smaller or larger than what will be saved.
+  const footprint = footprintFor(selectedModelData ?? pickedModelData);
 
   // Auto-select next available channel when toggled
   useEffect(() => {
@@ -234,16 +209,33 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       const universeNum = parseInt(universe, 10);
       if (isNaN(universeNum)) return;
 
-      const channelCount = getSelectedModeChannelCount();
-      const nextChannel = findNextAvailableChannel(universeNum, channelCount);
+      const nextChannel = findNextAvailableChannel(existingFixtures, universeNum, footprint);
 
       if (nextChannel > 0) {
         setStartChannel(nextChannel.toString());
       } else {
-        setError(`No space available in universe ${universe} for fixture with ${channelCount} channels`);
+        setError(`No space available in universe ${universe} for fixture with ${footprint} channels`);
       }
     }
-  }, [autoSelectChannel, universe, selectedModeId, getSelectedModeChannelCount, findNextAvailableChannel]);
+  }, [autoSelectChannel, universe, selectedModeId, footprint, existingFixtures]);
+
+  // Why the fixture can't be patched at these channels, or null if it can.
+  const findChannelError = (universeNum: number, startChannelNum: number, channelCount: number) => {
+    const endChannel = startChannelNum + channelCount - 1;
+
+    const overlap = findOverlappingFixture(existingFixtures, universeNum, startChannelNum, channelCount);
+    if (overlap) {
+      const overlapEnd = overlap.startChannel + patchedFootprint(overlap) - 1;
+      return `Channel overlap detected with fixture "${overlap.name}" (U${overlap.universe}:${overlap.startChannel}-${overlapEnd}). Your fixture would use channels ${startChannelNum}-${endChannel}.`;
+    }
+
+    // Check if channels exceed DMX limit
+    if (endChannel > 512) {
+      return `Channels exceed DMX limit of 512. Your fixture would use channels ${startChannelNum}-${endChannel}.`;
+    }
+
+    return null;
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -270,20 +262,20 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       return;
     }
 
-    // Check for channel overlap (excluding current fixture)
-    const overlap = checkChannelOverlap(universeNum, startChannelNum);
-    if (overlap) {
-      const channelCount = getSelectedModeChannelCount();
-      const endChannel = startChannelNum + channelCount - 1;
-      setError(`Channel overlap detected with fixture "${overlap.name}" (U${overlap.universe}:${overlap.startChannel}-${overlap.startChannel + (overlap.mode?.channelCount || 1) - 1}). Your fixture would use channels ${startChannelNum}-${endChannel}.`);
-      return;
-    }
-
-    // Check if channels exceed DMX limit
-    const channelCount = getSelectedModeChannelCount();
-    if (startChannelNum + channelCount - 1 > 512) {
-      setError(`Channels exceed DMX limit of 512. Your fixture would use channels ${startChannelNum}-${startChannelNum + channelCount - 1}.`);
-      return;
+    // If neither the address nor the number of channels can change, don't
+    // check them: a rename must still work on a rig that already overlaps.
+    const addressChanged = universeNum !== fixture.universe || startChannelNum !== fixture.startChannel;
+    if (addressChanged || definitionChanged || modeChanged) {
+      // Both sizes are the same unless the model list is gone. Then a smaller
+      // listed size goes first, so a clash it already finds is reported as
+      // before. It can't block a save that fits: those channels are needed too.
+      const channelError =
+        findChannelError(universeNum, startChannelNum, Math.min(listedFootprint, footprint)) ??
+        findChannelError(universeNum, startChannelNum, footprint);
+      if (channelError) {
+        setError(channelError);
+        return;
+      }
     }
 
     updateFixture({
@@ -292,8 +284,12 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
         input: {
           name,
           description: description || null,
-          definitionId: selectedDefinitionId,
-          modeId: selectedModeId || null,
+          // Leave both out if unchanged. This page may be out of date, and an
+          // old definitionId would switch the model back. The backend rebuilds
+          // the channels whenever modeId is present (null clears the mode).
+          ...(definitionChanged || modeChanged
+            ? { definitionId: selectedDefinitionId, modeId: selectedModeId || null }
+            : {}),
           universe: universeNum,
           startChannel: startChannelNum,
         },
@@ -317,8 +313,7 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     setUniverse("1");
     setStartChannel("1");
     setSelectedDefinitionId('');
-    setSelectedModeId('');
-    setSelectedModelData(null);
+    setPickedModeId(null);
     setName('');
     setDescription('');
     setError(null);

@@ -634,6 +634,7 @@ export default function FixturesPage() {
             }}
             fixture={selectedFixture}
             onFixtureUpdated={handleFixtureUpdated}
+            projectId={currentProject.id}
           />
           <ImportOFLFixtureModal
             isOpen={isImportModalOpen}
