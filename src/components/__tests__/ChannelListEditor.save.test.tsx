@@ -673,6 +673,22 @@ describe('ChannelListEditor save, inside the real LookEditorLayout', () => {
       await waitForSaves(2);
     });
 
+    it('goes away when a list without a parent closes', async () => {
+      await renderEditor(() => (
+        <ApolloProvider client={server.client}>
+          <ChannelListEditor lookId="look-1" onClose={onClose} />
+        </ApolloProvider>
+      ));
+      rename();
+      server.deleteFixture('f2');
+      clickListSave();
+      await waitFor(() => expectMessage(NOTICE, 'status'));
+      clickInDialog('discard');
+      await settle();
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expectNoMessage();
+    });
+
     it('stays when the other editor saves', async () => {
       await failSave();
       await saveInParent();
