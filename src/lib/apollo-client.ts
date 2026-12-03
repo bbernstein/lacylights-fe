@@ -4,6 +4,9 @@ import { GraphQLWsLink } from '@apollo/client/link/subscriptions';
 import { createClient, Client } from 'graphql-ws';
 import { getMainDefinition } from '@apollo/client/utilities';
 import { WEBSOCKET_CONFIG } from '@/constants/websocket';
+import { isRenewalDue, renewLogin } from '@/lib/auth-renewal';
+import { authRenewalLink } from '@/lib/auth-renewal-link';
+import { getAccessToken } from '@/lib/auth-storage';
 import { DEVICE_ID_KEY } from '@/lib/device';
 import {
   ensureRuntimeConfig,
@@ -34,6 +37,15 @@ const httpLink = createHttpLink({
   credentials: 'include',
 });
 
+// The device ID, or null if there is none or storage is blocked
+function getStoredDeviceId(): string | null {
+  try {
+    return localStorage.getItem(DEVICE_ID_KEY);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Creates a new WebSocket client and link.
  * Called on initial setup and when reconnecting.
@@ -47,9 +59,14 @@ function createWsClient(): void {
     // Use async URL function to ensure config is loaded before connecting
     url: async () => getWebSocketUrl(),
     lazy: true, // Don't connect until first subscription
-    connectionParams: () => {
-      const token = localStorage.getItem('token');
-      const deviceId = localStorage.getItem(DEVICE_ID_KEY);
+    // Must never reject: graphql-ws would then stop reconnecting
+    connectionParams: async () => {
+      if (isRenewalDue()) {
+        await renewLogin();
+      }
+      // Read the token after the wait, because it may be new
+      const token = getAccessToken();
+      const deviceId = getStoredDeviceId();
       return {
         authorization: token ? `Bearer ${token}` : '',
         // Include device fingerprint for device-based authentication
@@ -241,7 +258,7 @@ const deviceLink = setContext((_, { headers }) => {
 
 // Use split link to route subscriptions to WebSocket and queries/mutations to HTTP
 // Uses dynamicWsLink so we can swap the underlying wsLink on reconnection
-// Link chain: configLink -> authLink -> deviceLink -> httpLink
+// Link chain: configLink -> authRenewalLink -> authLink -> deviceLink -> httpLink
 const splitLink = typeof window !== 'undefined' && wsLink ? split(
   ({ query }) => {
     const definition = getMainDefinition(query);
@@ -251,8 +268,8 @@ const splitLink = typeof window !== 'undefined' && wsLink ? split(
     );
   },
   dynamicWsLink,
-  from([configLink, authLink, deviceLink, httpLink]),
-) : from([configLink, authLink, deviceLink, httpLink]);
+  from([configLink, authRenewalLink, authLink, deviceLink, httpLink]),
+) : from([configLink, authRenewalLink, authLink, deviceLink, httpLink]);
 
 const apolloClient = new ApolloClient({
   link: splitLink,
