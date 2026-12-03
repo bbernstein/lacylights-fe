@@ -25,6 +25,10 @@ export interface FakeLookServer {
   addFixture(id: string): void;
   /** Delete these when updateLook arrives, after the pre-filter ran (the race). */
   deleteFixturesOnNextUpdate(ids: string[]): void;
+  /** Undo a deletion as the server does: the fixture and its look values are back. */
+  restoreToLook(id: string): void;
+  /** Take a fixture out of the look, as another user would. The fixture still exists. */
+  removeFromLook(id: string): void;
   /** While true, GetProjectFixtureIds fails with a network error. */
   failFixtureIdQuery: boolean;
   /** While true, GetProjectFixtureIds answers with `project: null`. */
@@ -33,6 +37,8 @@ export interface FakeLookServer {
   failNextGetLook: boolean;
   /** Answer GetLook this much later, as a slow network does. */
   getLookDelayMs: number;
+  /** Answer GetProjectFixtureIds this much later, as a slow network does. */
+  fixtureIdsDelayMs: number;
   /** Reject the next updateLook with this GraphQL error text. */
   nextUpdateError: string | null;
   updateCalls: Array<{ id: string; input: Record<string, unknown> }>;
@@ -137,9 +143,18 @@ export function createFakeLookServer(): FakeLookServer {
     ),
   };
 
+  const removeFromLook = (id: string) => {
+    look.values = look.values.filter((value) => value.fixtureId !== id);
+  };
+
   const deleteFixture = (id: string) => {
     fixtures.delete(id);
-    look.values = look.values.filter((value) => value.fixtureId !== id);
+    removeFromLook(id);
+  };
+
+  const restoreToLook = (id: string) => {
+    addFixture(id);
+    look.values.push(createLookValue({ fixtureId: id, channels: [{ offset: 0, value: 33 }] }));
   };
 
   const projectData = (): Entity => ({
@@ -244,6 +259,12 @@ export function createFakeLookServer(): FakeLookServer {
     }
   };
 
+  const delayMs = (operationName: string) => {
+    if (operationName === 'GetLook') return server.getLookDelayMs;
+    if (operationName === 'GetProjectFixtureIds') return server.fixtureIdsDelayMs;
+    return 0;
+  };
+
   const link = new ApolloLink((operation) => {
     const definition = getMainDefinition(operation.query);
     if (definition.kind === 'OperationDefinition' && definition.operation === 'subscription') {
@@ -258,7 +279,7 @@ export function createFakeLookServer(): FakeLookServer {
         } catch (error) {
           observer.error(error);
         }
-      }, operation.operationName === 'GetLook' ? server.getLookDelayMs : 0);
+      }, delayMs(operation.operationName));
       return () => clearTimeout(timer);
     });
   });
@@ -272,6 +293,8 @@ export function createFakeLookServer(): FakeLookServer {
     }),
     deleteFixture,
     addFixture,
+    removeFromLook,
+    restoreToLook,
     deleteFixturesOnNextUpdate: (ids) => {
       fixturesToDeleteOnUpdate = ids;
     },
@@ -279,6 +302,7 @@ export function createFakeLookServer(): FakeLookServer {
     nullProject: false,
     failNextGetLook: false,
     getLookDelayMs: 0,
+    fixtureIdsDelayMs: 0,
     nextUpdateError: null,
     updateCalls: [],
     counts: { getLook: 0, fixtureIds: 0 },

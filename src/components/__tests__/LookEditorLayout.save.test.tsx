@@ -30,6 +30,7 @@ jest.mock('../ChannelListEditor', () => {
 // Keeps the latest props of the 2D layout and the latest Stream Dock handlers
 const mockCanvas: {
   props: {
+    fixtures: Array<{ id: string }>;
     selectedFixtureIds: Set<string>;
     highlightedFixtureId: string | null;
     onSelectionChange: (ids: Set<string>) => void;
@@ -91,9 +92,9 @@ describe('LookEditorLayout save', () => {
     jest.restoreAllMocks();
   });
 
-  const tree = (mode: Mode) => (
+  const tree = (mode: Mode, lookId = 'look-1') => (
     <ApolloProvider client={server.client}>
-      <LookEditorLayout lookId="look-1" mode={mode} onClose={onClose} onToggleMode={onToggleMode} />
+      <LookEditorLayout lookId={lookId} mode={mode} onClose={onClose} onToggleMode={onToggleMode} />
     </ApolloProvider>
   );
 
@@ -394,6 +395,323 @@ describe('LookEditorLayout save', () => {
       expect(state().isDirty).toBe(true);
       expect(state().activeChannels.has('f2')).toBe(false);
       expect(state().channelValues.has('f2')).toBe(false);
+    });
+  });
+
+  describe('old look that arrives late after a recovery (T12)', () => {
+    const recoverThenDeliverOldLook = async () => {
+      const oldLook = server.client.readQuery({ query: GET_LOOK, variables: { id: 'look-1' } });
+      await failSaveBecauseF2WasDeleted();
+      server.client.writeQuery({ query: GET_LOOK, variables: { id: 'look-1' }, data: oldLook });
+      await settle();
+    };
+
+    it('does not send the deleted fixture again, also without the fixture IDs', async () => {
+      await renderEditor();
+      await recoverThenDeliverOldLook();
+      server.failFixtureIdQuery = true;
+
+      await clickSave();
+      await waitFor(() => expect(server.updateCalls).toHaveLength(2));
+      await settle();
+
+      expect(sentIds(1)).toEqual(['f1']);
+      expectNoMessage();
+      expect(state().isDirty).toBe(false);
+    });
+
+    it('does not show the deleted fixture again', async () => {
+      const { setMode } = await renderEditor();
+      await recoverThenDeliverOldLook();
+
+      setMode('layout');
+
+      expect(mockCanvas.props!.fixtures.map((fixture) => fixture.id)).toEqual(['f1']);
+      expect(state().deletedFixtureIds).toEqual(new Set(['f2']));
+    });
+
+    it('remembers the deleted fixtures of earlier recoveries', async () => {
+      await renderEditor();
+      edit('f3', 0, 10);
+      const oldLook = server.client.readQuery({ query: GET_LOOK, variables: { id: 'look-1' } });
+      await failSaveBecauseF2WasDeleted();
+      server.deleteFixturesOnNextUpdate(['f1']);
+      await clickSave();
+      await waitFor(() => expect(server.updateCalls).toHaveLength(2));
+      await settle();
+
+      server.client.writeQuery({ query: GET_LOOK, variables: { id: 'look-1' }, data: oldLook });
+      await settle();
+      server.failFixtureIdQuery = true;
+      await clickSave();
+      await waitFor(() => expect(server.updateCalls).toHaveLength(3));
+
+      expect(sentIds(2)).toEqual(['f3']);
+    });
+
+    it('shows and sends the fixture again if the user added it back', async () => {
+      await renderEditor();
+      await recoverThenDeliverOldLook();
+      server.addFixture('f2');
+      edit('f2', 0, 5);
+
+      await clickSave();
+      await waitFor(() => expect(server.updateCalls).toHaveLength(2));
+      await settle();
+
+      expect(sentIds(1)).toEqual(['f1', 'f2']);
+      expect(state().deletedFixtureIds.size).toBe(0);
+      expect(state().isDirty).toBe(false);
+    });
+  });
+
+  describe('a deletion that was undone before the next save (T18)', () => {
+    it('does not take the fixture out of the look', async () => {
+      await renderEditor();
+      await failSaveBecauseF2WasDeleted();
+      server.restoreToLook('f2');
+      await server.client.query({
+        query: GET_LOOK,
+        variables: { id: 'look-1' },
+        fetchPolicy: 'network-only',
+      });
+      await settle();
+
+      await clickSave();
+      await waitFor(() => expect(server.updateCalls).toHaveLength(2));
+      await settle();
+
+      expect(sentIds(1)).toEqual(['f1', 'f2']);
+      expect(sentChannels(1, 'f2')).toEqual([{ offset: 0, value: 33 }]);
+      expect(state().channelValues.get('f2')).toEqual([33, 0]);
+      expect(state().isDirty).toBe(false);
+      expectNoMessage();
+    });
+  });
+
+  describe('a fixture left out before the save that was then rejected (T13)', () => {
+    it('is removed too, so the next save does not send it', async () => {
+      await renderEditor();
+      edit('f3', 0, 10);
+      server.deleteFixture('f2');
+      server.deleteFixturesOnNextUpdate(['f1']);
+      await clickSave();
+      await expectMessage(STALE_ERROR);
+      await settle();
+      expect(sentIds(0)).toEqual(['f1', 'f3']);
+      expect(Array.from(state().channelValues.keys())).toEqual(['f3']);
+      server.failFixtureIdQuery = true;
+
+      await clickSave();
+      await waitFor(() => expect(server.updateCalls).toHaveLength(2));
+      await settle();
+
+      expect(sentIds(1)).toEqual(['f3']);
+      expectNoMessage();
+    });
+
+    it('does not turn another error into the deleted-fixtures message', async () => {
+      await renderEditor();
+      server.deleteFixture('f2');
+      server.nextUpdateError = GO_FOREIGN_KEY_ERROR;
+      edit('f1', 0, 99);
+
+      await clickSave();
+      await expectMessage(GO_FOREIGN_KEY_ERROR);
+      await settle();
+
+      expect(state().channelValues.has('f2')).toBe(false);
+      expect(state().channelValues.get('f1')).toEqual([99, 20]);
+    });
+  });
+
+  describe('edits of a fixture that still exists (T14)', () => {
+    /** Someone takes f1 out of the look and deletes f2; nobody can tell which one is gone. */
+    const failSaveWithoutFixtureIds = async (message: string) => {
+      server.removeFromLook('f1');
+      server.deleteFixturesOnNextUpdate(['f2']);
+      server.failFixtureIdQuery = true;
+      await clickSave();
+      await expectMessage(message);
+      await settle();
+    };
+
+    it('keeps changed values when the fixture IDs are not available', async () => {
+      await renderEditor();
+      edit('f1', 0, 99);
+
+      await failSaveWithoutFixtureIds(STALE_ERROR);
+
+      expect(state().channelValues.get('f1')).toEqual([99, 20]);
+      expect(state().channelValues.has('f2')).toBe(false);
+      await clickSave();
+      await waitFor(() => expect(server.updateCalls).toHaveLength(2));
+      await settle();
+      expect(sent(1)).toEqual([
+        {
+          fixtureId: 'f1',
+          channels: [
+            { offset: 0, value: 99 },
+            { offset: 1, value: 20 },
+          ],
+        },
+      ]);
+      expectNoMessage();
+    });
+
+    it('keeps channel on/off changes when the fixture IDs are not available', async () => {
+      await renderEditor();
+      toggle('f1', 1, false);
+
+      await failSaveWithoutFixtureIds(STALE_ERROR);
+
+      expect(state().activeChannels.get('f1')).toEqual(new Set([0]));
+      await clickSave();
+      await waitFor(() => expect(server.updateCalls).toHaveLength(2));
+      expect(sent(1)).toEqual([{ fixtureId: 'f1', channels: [{ offset: 0, value: 10 }] }]);
+    });
+
+    it('removes nothing that was edited, until the fixture IDs are available again', async () => {
+      await renderEditor();
+      edit('f1', 0, 99);
+      edit('f2', 0, 88);
+
+      await failSaveWithoutFixtureIds(GO_FOREIGN_KEY_ERROR);
+
+      expect(state().channelValues.get('f1')).toEqual([99, 20]);
+      expect(state().channelValues.get('f2')).toEqual([88, 20]);
+
+      server.failFixtureIdQuery = false;
+      await clickSave();
+      await expectMessage(STALE_NOTICE);
+      expect(sentIds(1)).toEqual(['f1']);
+    });
+  });
+
+  describe('selection after a save that left out a fixture (T15)', () => {
+    it('forgets the deleted fixture in the selection and the highlight', async () => {
+      const { setMode } = await renderEditor();
+      edit('f1', 0, 99);
+      setMode('layout');
+      act(() => mockCanvas.props!.onSelectionChange(new Set(['f1', 'f2'])));
+      act(() => mockDock.handlers!.handleNavigateFixture(1));
+      act(() => mockDock.handlers!.handleNavigateFixture(1));
+      expect(mockCanvas.props!.highlightedFixtureId).toBe('f2');
+      server.deleteFixture('f2');
+
+      await clickSave();
+      await expectMessage(STALE_NOTICE);
+      await settle();
+
+      expect(mockCanvas.props!.selectedFixtureIds).toEqual(new Set(['f1']));
+      expect(mockCanvas.props!.highlightedFixtureId).toBeNull();
+    });
+
+    it('forgets it after a save in the channel list too', async () => {
+      const { setMode } = await renderEditor();
+      setMode('layout');
+      act(() => mockCanvas.props!.onSelectionChange(new Set(['f1', 'f2'])));
+      setMode('channels');
+      server.deleteFixture('f2');
+
+      await act(async () => {
+        await state().onRecoveredSave(['f2']);
+      });
+      await settle();
+      setMode('layout');
+
+      expect(mockCanvas.props!.selectedFixtureIds).toEqual(new Set(['f1']));
+    });
+  });
+
+  describe('undo after a recovery (T16)', () => {
+    it('cannot bring back the deleted fixture, and still undoes other edits', async () => {
+      await renderEditor();
+      edit('f2', 0, 88);
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await clickSave();
+      await expectMessage(STALE_ERROR);
+      await settle();
+      expect(state().canUndo).toBe(false);
+      act(() => state().onUndo());
+      expect(state().channelValues.has('f2')).toBe(false);
+
+      edit('f1', 0, 99);
+      expect(state().canUndo).toBe(true);
+      act(() => state().onUndo());
+      expect(state().channelValues.get('f1')).toEqual([10, 20]);
+    });
+
+    it('cannot bring back the deleted fixture after the channel list saved', async () => {
+      await renderEditor();
+      edit('f2', 0, 88);
+      server.deleteFixture('f2');
+
+      await act(async () => {
+        await state().onRecoveredSave(['f2']);
+      });
+      await settle();
+
+      expect(state().canUndo).toBe(false);
+      expect(state().isDirty).toBe(false);
+    });
+  });
+
+  describe('edits made during the fixture ID query (T17)', () => {
+    const startSlowSave = async () => {
+      await renderEditor();
+      edit('f1', 0, 99);
+      server.fixtureIdsDelayMs = 20;
+      await clickSave();
+      expect(server.updateCalls).toHaveLength(0);
+    };
+
+    it('do not come from another look that was opened meanwhile', async () => {
+      const view = render(tree('channels'));
+      await screen.findByTestId('channel-list-editor');
+      await waitFor(() => expect(state().channelValues.size).toBeGreaterThan(0));
+      const { look: firstLook } = server.client.readQuery<{
+        look: { fixtureValues: Array<{ fixture: object }> };
+      }>({ query: GET_LOOK, variables: { id: 'look-1' } })!;
+      const f1Value = firstLook.fixtureValues[0];
+      const f3Value = { ...f1Value, id: 'other', fixture: { ...f1Value.fixture, id: 'f3' } };
+      server.client.writeQuery({
+        query: GET_LOOK,
+        variables: { id: 'look-2' },
+        data: { look: { ...firstLook, id: 'look-2', fixtureValues: [f3Value] } },
+      });
+      edit('f1', 0, 99);
+      server.fixtureIdsDelayMs = 20;
+      server.getLookDelayMs = 100;
+      await clickSave();
+
+      view.rerender(tree('channels', 'look-2'));
+      await waitFor(() => expect(server.updateCalls).toHaveLength(1));
+      await settle();
+
+      expect(server.updateCalls[0].id).toBe('look-1');
+      expect(sentIds(0)).toEqual(['f1', 'f2']);
+      expect(sentChannels(0, 'f1')).toContainEqual({ offset: 0, value: 99 });
+    });
+
+    it('are part of the save: a removed fixture', async () => {
+      await startSlowSave();
+      act(() => state().onRemoveFixture('f2'));
+      await expectSaved();
+
+      expect(sentIds(0)).toEqual(['f1']);
+    });
+
+    it('are part of the save: values and on/off changes', async () => {
+      await startSlowSave();
+      edit('f1', 0, 77);
+      toggle('f1', 1, false);
+      await expectSaved();
+      await settle();
+
+      expect(sentChannels(0, 'f1')).toEqual([{ offset: 0, value: 77 }]);
+      expect(state().channelValues.get('f1')?.[0]).toBe(77);
+      expect(state().isDirty).toBe(false);
     });
   });
 

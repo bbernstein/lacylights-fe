@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { ApolloProvider } from '@apollo/client';
 import ChannelListEditor from '../ChannelListEditor';
 import LookEditorLayout, { SharedEditorState } from '../LookEditorLayout';
+import { GET_LOOK } from '@/graphql/looks';
 import {
   createFakeLookServer,
   FakeLookServer,
@@ -80,13 +81,15 @@ describe('ChannelListEditor save', () => {
   const renderAlone = async (
     props: Partial<React.ComponentProps<typeof ChannelListEditor>> = {}
   ) => {
-    render(
+    const tree = (lookId: string) => (
       <ApolloProvider client={server.client}>
-        <ChannelListEditor lookId="look-1" {...props} />
+        <ChannelListEditor lookId={lookId} {...props} />
       </ApolloProvider>
     );
+    const view = render(tree('look-1'));
     await waitFor(() => expect(nameInput()).toHaveValue('Test Look'));
     await settle();
+    return { openLook: (lookId: string) => view.rerender(tree(lookId)) };
   };
 
   /** Let pending replies and Apollo's delayed cache updates arrive. */
@@ -375,6 +378,182 @@ describe('ChannelListEditor save', () => {
     });
   });
 
+  describe.each([
+    ['in the layout', () => renderLayout(), () => expectClean()],
+    // Without shared state a saved value counts as unsaved until a reload
+    ['without shared state', () => renderAlone(), () => {}],
+  ])('review fixes (%s)', (_label, renderEditor, expectCleanInLayout) => {
+    const failSave = async () => {
+      await save();
+      expectMessage(STALE_ERROR);
+    };
+
+    it('ignores a deleted fixture in an old look that arrives late (C14)', async () => {
+      await renderEditor();
+      const oldLook = server.client.readQuery({ query: GET_LOOK, variables: { id: 'look-1' } });
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await failSave();
+      server.client.writeQuery({ query: GET_LOOK, variables: { id: 'look-1' }, data: oldLook });
+      await settle();
+      expect(rows()).toEqual(['f1']);
+      server.failFixtureIdQuery = true;
+
+      await save();
+
+      expect(sentIds(1)).toEqual(['f1']);
+      expectNoMessage();
+      expectClean();
+    });
+
+    it('shows a deleted fixture again after it came back and was saved (C14)', async () => {
+      await renderEditor();
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await failSave();
+      server.addFixture('f2');
+      await save();
+      await openAddFixtures();
+      await user.click(screen.getByRole('checkbox', { name: /Fixture f2/ }));
+      await user.click(screen.getByRole('button', { name: 'Add (1)' }));
+
+      await save();
+
+      expect(sentIds(2)).toEqual(['f1', 'f2']);
+      expect(rows()).toEqual(['f1', 'f2']);
+    });
+
+    it('does not take out a fixture whose deletion was undone (C20)', async () => {
+      await renderEditor();
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await failSave();
+      server.restoreToLook('f2');
+      await server.client.query({
+        query: GET_LOOK,
+        variables: { id: 'look-1' },
+        fetchPolicy: 'network-only',
+      });
+      await settle();
+
+      await save();
+
+      expect(sentIds(1)).toEqual(['f1', 'f2']);
+      expect(sentChannels(1, 'f2')).toEqual([{ offset: 0, value: 33 }]);
+      expect(rows()).toEqual(['f1', 'f2']);
+      expectNoMessage();
+      expectCleanInLayout();
+    });
+
+    it.each([
+      ['known', false],
+      ['not available', true],
+    ])(
+      'keeps edits of a fixture that was only taken out of the look, IDs %s (C16)',
+      async (_ids, failFixtureIdQuery) => {
+        await renderEditor();
+        await expandF1();
+        setF1(0, 99);
+        await user.click(f1Toggle(1));
+        server.removeFromLook('f1');
+        server.deleteFixturesOnNextUpdate(['f2']);
+        server.failFixtureIdQuery = failFixtureIdQuery;
+
+        await failSave();
+
+        expect(rows()).toEqual(['f1']);
+        expect(f1Input(0)).toHaveValue(99);
+        expect(f1Toggle(1)).not.toBeChecked();
+
+        await save();
+
+        expect(server.updateCalls[1].input.fixtureValues).toEqual([
+          { fixtureId: 'f1', channels: [{ offset: 0, value: 99 }] },
+        ]);
+        expectNoMessage();
+        expect(f1Input(0)).toHaveValue(99);
+        expectCleanInLayout();
+      }
+    );
+
+    it('cannot bring back the deleted fixture with undo (C18)', async () => {
+      await renderEditor();
+      await user.click(screen.getAllByTitle('Expand channel sliders')[1]);
+      fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '88' } });
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await failSave();
+
+      expect(screen.getByTitle('Undo (Cmd+Z)')).toBeDisabled();
+      await save();
+      expect(screen.getByTitle('Undo (Cmd+Z)')).toBeDisabled();
+      expectClean();
+    });
+
+    it('sends edits made during the fixture ID query (C19)', async () => {
+      await renderEditor();
+      await expandF1();
+      server.fixtureIdsDelayMs = 20;
+      fireEvent.click(saveButton());
+      setF1(0, 77);
+      await waitFor(() => expect(server.updateCalls).toHaveLength(1));
+      await settle();
+
+      expect(sentChannels(0, 'f1')).toEqual([
+        { offset: 0, value: 77 },
+        { offset: 1, value: 20 },
+      ]);
+    });
+  });
+
+  describe('a fixture left out before the save that was then rejected (C15)', () => {
+    it('is removed in the parent too', async () => {
+      await renderLayout();
+      await addF3();
+      server.deleteFixture('f2');
+      server.deleteFixturesOnNextUpdate(['f1']);
+      await save();
+      expectMessage(STALE_ERROR);
+      expect(sentIds(0)).toEqual(['f1', 'f3']);
+      server.failFixtureIdQuery = true;
+
+      await saveInParent();
+
+      expect(sentIds(1)).toEqual(['f3']);
+      expectNoMessage();
+    });
+
+    it('is removed without shared state', async () => {
+      await renderAlone();
+      await user.click(screen.getAllByTitle('Expand channel sliders')[1]);
+      fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '88' } });
+      server.deleteFixture('f2');
+      server.deleteFixturesOnNextUpdate(['f1']);
+
+      await save();
+
+      expectMessage(STALE_ERROR);
+      expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    });
+  });
+
+  it('tells the parent which fixtures a save left out (C17)', async () => {
+    const onRecoveredSave = jest.fn().mockResolvedValue(undefined);
+    await renderAlone({
+      sharedState: {
+        channelValues: new Map(),
+        activeChannels: new Map(),
+        removedFixtureIds: new Set(),
+        deletedFixtureIds: new Set(),
+        saveMessage: null,
+        onSaveMessageChange: jest.fn(),
+        isRecoveryPending: () => false,
+        onRecoveredSave,
+      } as unknown as SharedEditorState,
+    });
+    server.deleteFixture('f2');
+
+    await save();
+
+    expect(onRecoveredSave).toHaveBeenCalledWith(['f2']);
+  });
+
   describe('message', () => {
     it('shows any other error next to Save and changes nothing (C5)', async () => {
       await renderLayout();
@@ -475,6 +654,45 @@ describe('ChannelListEditor save', () => {
   });
 
   describe('without shared state (C8)', () => {
+    it('cannot undo an edit of a fixture that a save left out (C18)', async () => {
+      await renderAlone();
+      await user.click(screen.getAllByTitle('Expand channel sliders')[1]);
+      fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '88' } });
+      expect(screen.getByTitle('Undo (Cmd+Z)')).toBeEnabled();
+      server.deleteFixture('f2');
+
+      await save();
+
+      expectMessage(STALE_NOTICE, 'status');
+      expect(screen.getByTitle('Undo (Cmd+Z)')).toBeDisabled();
+    });
+
+    it('does not save values of another look that was opened meanwhile (C19)', async () => {
+      const { openLook } = await renderAlone();
+      await expandF1();
+      setF1(0, 99);
+      const { look } = server.client.readQuery<{ look: object }>({
+        query: GET_LOOK,
+        variables: { id: 'look-1' },
+      })!;
+      server.client.writeQuery({
+        query: GET_LOOK,
+        variables: { id: 'look-2' },
+        data: { look: { ...look, id: 'look-2', fixtureValues: [] } },
+      });
+      server.fixtureIdsDelayMs = 20;
+      server.getLookDelayMs = 100;
+      fireEvent.click(saveButton());
+
+      openLook('look-2');
+      await waitFor(() => expect(server.updateCalls).toHaveLength(1));
+      await settle();
+
+      expect(server.updateCalls[0].id).toBe('look-1');
+      expect(sentIds(0)).toEqual(['f1', 'f2']);
+      expect(sentChannels(0, 'f1')).toContainEqual({ offset: 0, value: 99 });
+    });
+
     it('does not send a deleted fixture, and says so', async () => {
       await renderAlone();
       server.deleteFixture('f2');
@@ -586,6 +804,7 @@ describe('ChannelListEditor save', () => {
         channelValues: new Map(),
         activeChannels: new Map(),
         removedFixtureIds: new Set(),
+        deletedFixtureIds: new Set(),
         isDirty: false,
         canUndo: false,
         canRedo: false,

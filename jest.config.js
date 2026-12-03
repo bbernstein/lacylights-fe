@@ -21,6 +21,7 @@ const customJestConfig = {
     "!src/lib/apollo-client.ts",
     "!src/types/**",
     "!src/generated/**",
+    "!src/test-utils/**",
     "!src/app/**/*Client.tsx",
     "!src/**/__tests__/**",
     "!src/**/*.test.{ts,tsx}",

@@ -773,4 +773,64 @@ describe('useUndoStack', () => {
       expect(peeked!.timestamp).toBeGreaterThan(0);
     });
   });
+
+  describe('forgetFixtures', () => {
+    const delta = (fixtureId: string) => ({
+      fixtureId,
+      channelIndex: 0,
+      previousValue: 1,
+      newValue: 2,
+    });
+
+    it('drops actions about the fixture only, and keeps the rest', () => {
+      const { result } = renderHook(() => useUndoStack({ coalesceWindowMs: 0 }));
+      act(() => {
+        result.current.pushAction({
+          type: 'CHANNEL_CHANGE',
+          channelDeltas: [delta('f1')],
+          description: 'f1',
+        });
+        result.current.pushAction({
+          type: 'BATCH_CHANGE',
+          channelDeltas: [delta('f1'), delta('f2')],
+          description: 'both',
+        });
+        result.current.pushAction({
+          type: 'ACTIVE_TOGGLE',
+          activeDeltas: [{ fixtureId: 'f2', channelIndex: 0, wasActive: true }],
+          description: 'toggle f2',
+        });
+        result.current.pushAction({
+          type: 'FIXTURE_REMOVE',
+          fixtureDeltas: [{ fixtureId: 'f2' }],
+          description: 'remove f2',
+        });
+      });
+
+      act(() => result.current.forgetFixtures(['f2']));
+
+      expect(result.current.undoStackLength).toBe(2);
+      expect(result.current.peekUndo()?.channelDeltas).toEqual([delta('f1')]);
+      expect(result.current.peekUndo()?.description).toBe('both');
+    });
+
+    it('also cleans the redo stack', () => {
+      const { result } = renderHook(() => useUndoStack());
+      act(() =>
+        result.current.pushAction({
+          type: 'CHANNEL_CHANGE',
+          channelDeltas: [delta('f2')],
+          description: 'f2',
+        })
+      );
+      act(() => {
+        result.current.undo();
+      });
+      expect(result.current.canRedo).toBe(true);
+
+      act(() => result.current.forgetFixtures(['f2']));
+
+      expect(result.current.canRedo).toBe(false);
+    });
+  });
 });

@@ -6,11 +6,14 @@ import {
   STALE_FIXTURES_ERROR,
   STALE_FIXTURES_NOTICE,
   fetchProjectFixtureIds,
+  findEditedFixtureIds,
   findFixturesDeletedElsewhere,
   findMissingFixtureIds,
+  findRestoredValues,
   getSaveErrorMessage,
   isMissingFixtureError,
   splitByCurrentFixtures,
+  withoutDeletedFixtures,
 } from '../staleFixtures';
 
 const FK_ERROR =
@@ -116,6 +119,107 @@ describe('staleFixtures', () => {
           refetchedLookIds: new Set(['f1', 'f2']),
         })
       ).toEqual([]);
+    });
+  });
+
+  describe('findMissingFixtureIds with edited fixtures', () => {
+    const args = {
+      submittedIds: ['f1', 'f2'],
+      previousLookIds: new Set(['f1', 'f2']),
+      refetchedLookIds: new Set<string>(),
+      editedIds: new Set(['f1']),
+    };
+
+    it('keeps them when the ID list is unknown', () => {
+      expect(findMissingFixtureIds({ ...args, currentIds: null })).toEqual(['f2']);
+    });
+
+    it('removes them when the ID list proves that they are gone', () => {
+      expect(findMissingFixtureIds({ ...args, currentIds: new Set() })).toEqual(['f1', 'f2']);
+    });
+  });
+
+  describe('withoutDeletedFixtures', () => {
+    const look = { id: 'l1', fixtureValues: [{ fixture: { id: 'f1' } }, { fixture: { id: 'f2' } }] };
+
+    it('removes deleted fixtures and keeps the rest', () => {
+      expect(withoutDeletedFixtures(look, new Set(['f2']))).toEqual({
+        id: 'l1',
+        fixtureValues: [{ fixture: { id: 'f1' } }],
+      });
+      expect(look.fixtureValues).toHaveLength(2);
+    });
+
+    it('returns the same object when there is nothing to remove', () => {
+      expect(withoutDeletedFixtures(look, new Set(['f3']))).toBe(look);
+    });
+
+    it.each([null, undefined])('returns %p as it is', (empty) => {
+      expect(withoutDeletedFixtures(empty, new Set(['f1']))).toBe(empty);
+    });
+  });
+
+  describe('findEditedFixtureIds', () => {
+    const loaded = [
+      { fixture: { id: 'f1' }, channels: [{ offset: 0, value: 10 }, { offset: 1, value: 20 }] },
+      { fixture: { id: 'f2' }, channels: null },
+    ];
+    const edited = (fixtureId: string, channels: { offset: number; value: number }[]) =>
+      Array.from(findEditedFixtureIds([{ fixtureId, channels }], loaded));
+
+    it.each([
+      ['the same values in another order', [{ offset: 1, value: 20 }, { offset: 0, value: 10 }], []],
+      ['a changed value', [{ offset: 0, value: 11 }, { offset: 1, value: 20 }], ['f1']],
+      ['a channel switched off', [{ offset: 0, value: 10 }], ['f1']],
+      [
+        'a channel switched on',
+        [{ offset: 0, value: 10 }, { offset: 1, value: 20 }, { offset: 2, value: 0 }],
+        ['f1'],
+      ],
+      ['another channel', [{ offset: 0, value: 10 }, { offset: 2, value: 20 }], ['f1']],
+    ])('compares the channels: %s', (_label, channels, expected) => {
+      expect(edited('f1', channels)).toEqual(expected);
+    });
+
+    it('treats missing channels as none', () => {
+      expect(edited('f2', [])).toEqual([]);
+      expect(edited('f2', [{ offset: 0, value: 0 }])).toEqual(['f2']);
+    });
+
+    it('ignores fixtures that are not in the look', () => {
+      expect(edited('f3', [{ offset: 0, value: 1 }])).toEqual([]);
+    });
+  });
+
+  describe('findRestoredValues', () => {
+    const look = {
+      fixtureValues: ['f1', 'f2', 'f3'].map((id) => ({
+        fixture: { id },
+        channels: id === 'f3' ? null : [{ __typename: 'ChannelValue', offset: 0, value: 7 }],
+      })),
+    };
+    const restored = (deleted: string[], current: string[] | null, submitted: string[] = []) =>
+      findRestoredValues(
+        look,
+        new Set(deleted),
+        current && new Set(current),
+        new Set(submitted)
+      );
+
+    it('finds removed fixtures that exist again, without extra fields', () => {
+      expect(restored(['f1', 'f2', 'f3'], ['f2', 'f3'])).toEqual([
+        { fixtureId: 'f2', channels: [{ offset: 0, value: 7 }] },
+        { fixtureId: 'f3', channels: [] },
+      ]);
+    });
+
+    it.each([
+      ['was not removed', [], ['f2'], []],
+      ['does not exist', ['f2'], ['f1'], []],
+      ['may not exist', ['f2'], null, []],
+      ['is sent anyway', ['f2'], ['f2'], ['f2']],
+    ])('ignores a fixture that %s', (_label, deleted, current, submitted) => {
+      expect(restored(deleted, current, submitted)).toEqual([]);
     });
   });
 

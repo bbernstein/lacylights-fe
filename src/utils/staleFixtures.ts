@@ -17,9 +17,19 @@ export const STALE_FIXTURES_NOTICE =
 
 const DEFAULT_SAVE_ERROR = 'Failed to save look';
 
-/** Server texts that can mean "this look refers to a fixture that no longer exists". */
+/**
+ * Server texts that can mean "this look refers to a fixture that no longer exists".
+ * lacylights-go sends "failed to update look and replace its fixture values: ...
+ * FOREIGN KEY constraint failed ..." today, and "fixture not found: <id>" later
+ * (lacylights-go#142). Another cause with the same text is harmless: the recovery
+ * then finds no deleted fixture and the server's text is shown.
+ */
 const MISSING_FIXTURE_PATTERNS = [/FOREIGN KEY constraint failed/i, /fixture not found/i];
 
+/**
+ * Result of the last look save. `error`: the save failed (role="alert").
+ * `notice`: the save worked but left out deleted fixtures (role="status").
+ */
 export interface SaveMessage {
   kind: 'error' | 'notice';
   text: string;
@@ -99,26 +109,96 @@ export function splitByCurrentFixtures<T extends { fixtureId: string }>(
   return { kept, droppedIds };
 }
 
+/** The parts of a look's fixture value that are needed to detect edits. */
+interface LookValue {
+  fixture: { id: string };
+  channels?: readonly { offset: number; value: number }[] | null;
+}
+
+/** Remove deleted fixtures from a look; the same object if there is nothing to remove. */
+export function withoutDeletedFixtures<L extends { fixtureValues: LookValue[] } | null | undefined>(
+  look: L,
+  deletedIds: ReadonlySet<string>
+): L {
+  if (!look?.fixtureValues.some((value) => deletedIds.has(value.fixture.id))) return look;
+  return {
+    ...look,
+    fixtureValues: look.fixtureValues.filter((value) => !deletedIds.has(value.fixture.id)),
+  };
+}
+
+/**
+ * Look values of fixtures that a recovery removed but that exist again, for
+ * example because the deletion was undone. A save must not leave them out.
+ */
+export function findRestoredValues(
+  look: { fixtureValues: LookValue[] },
+  deletedIds: ReadonlySet<string>,
+  currentIds: Set<string> | null,
+  submittedIds: ReadonlySet<string>
+): { fixtureId: string; channels: { offset: number; value: number }[] }[] {
+  return look.fixtureValues
+    .filter(
+      ({ fixture: { id } }) => deletedIds.has(id) && currentIds?.has(id) && !submittedIds.has(id)
+    )
+    .map(({ fixture, channels }) => ({
+      fixtureId: fixture.id,
+      channels: (channels ?? []).map(({ offset, value }) => ({ offset, value })),
+    }));
+}
+
+/**
+ * Fixtures of the look whose values to send differ from the loaded ones, so the
+ * user has unsaved edits for them.
+ */
+export function findEditedFixtureIds(
+  submitted: readonly {
+    fixtureId: string;
+    channels: readonly { offset: number; value: number }[];
+  }[],
+  lookValues: readonly LookValue[]
+): Set<string> {
+  const loaded = new Map(lookValues.map((value) => [value.fixture.id, value.channels ?? []]));
+  return new Set(
+    submitted
+      .filter(({ fixtureId, channels }) => {
+        const loadedChannels = loaded.get(fixtureId);
+        if (!loadedChannels) return false;
+        const loadedByOffset = new Map(loadedChannels.map(({ offset, value }) => [offset, value]));
+        return (
+          channels.length !== loadedByOffset.size ||
+          channels.some(({ offset, value }) => loadedByOffset.get(offset) !== value)
+        );
+      })
+      .map(({ fixtureId }) => fixtureId)
+  );
+}
+
 /**
  * Which submitted fixtures no longer exist. Without an ID list, a fixture counts
  * as missing only if it was in the old look and is gone from the refetched one,
- * so a pending add is never mistaken for a deleted fixture.
+ * so a pending add is never mistaken for a deleted fixture. It may also just have
+ * been taken out of the look, so fixtures in `editedIds` are then kept.
  */
 export function findMissingFixtureIds({
   submittedIds,
   currentIds,
   previousLookIds,
   refetchedLookIds,
+  editedIds = new Set(),
 }: {
   submittedIds: readonly string[];
   currentIds: Set<string> | null;
   previousLookIds: Set<string>;
   refetchedLookIds: Set<string>;
+  editedIds?: ReadonlySet<string>;
 }): string[] {
   if (currentIds !== null) {
     return submittedIds.filter((id) => !currentIds.has(id));
   }
-  return submittedIds.filter((id) => previousLookIds.has(id) && !refetchedLookIds.has(id));
+  return submittedIds.filter(
+    (id) => previousLookIds.has(id) && !refetchedLookIds.has(id) && !editedIds.has(id)
+  );
 }
 
 /**
@@ -136,11 +216,14 @@ export async function findFixturesDeletedElsewhere(
     projectId,
     submittedIds,
     previousLookIds,
+    editedIds,
   }: {
     lookId: string;
     projectId: string | null | undefined;
     submittedIds: readonly string[];
     previousLookIds: Set<string>;
+    /** Fixtures with unsaved edits; removed only if the ID list proves they are gone */
+    editedIds?: ReadonlySet<string>;
   }
 ): Promise<string[]> {
   try {
@@ -160,6 +243,7 @@ export async function findFixturesDeletedElsewhere(
       currentIds,
       previousLookIds,
       refetchedLookIds: new Set(data.look.fixtureValues.map((value) => value.fixture.id)),
+      editedIds,
     });
   } catch {
     // Without a fresh look, nothing may be removed from the user's edits.
