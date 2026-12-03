@@ -459,6 +459,46 @@ describe('LookEditorLayout save', () => {
       expect(state().channelValues.get('f1')).not.toEqual([99, 5]);
     });
 
+    describe('after a newer edit, Discard goes back to the server and clears "unsaved"', () => {
+      const discard = async () => {
+        click('Looks');
+        clickInDialog('discard');
+        await settle();
+      };
+
+      it.each([
+        ['a fixture was deleted elsewhere', () => server.deleteFixture('f2'), ['f1']],
+        ['a fixture was added here', addF3, ['f1', 'f2', 'f3']],
+        ['a switch was turned off', () => toggle('f1', 1, false), ['f1', 'f2']],
+      ])('%s', async (_name, arrange, ids) => {
+        await renderEditor();
+        edit('f1', 0, 99);
+        arrange();
+        await changeDuring('save', () => edit('f1', 0, 5));
+        expect(state().isDirty).toBe(true);
+        await discard();
+        expect(Array.from(state().channelValues.keys())).toEqual(ids);
+        expect(state().channelValues.get('f1')![0]).toBe(99);
+        expect(state().isDirty).toBe(false);
+
+        // A switch still counts as an edit
+        toggle('f1', 0, false);
+        expect(state().isDirty).toBe(true);
+      });
+
+      it('after a failed reload too', async () => {
+        await renderEditor();
+        toggle('f1', 1, false);
+        server.failNextGetLook = true;
+        await save();
+        expectMessage(RELOAD_ERROR);
+        edit('f1', 0, 5);
+        await discard();
+        expect(state().channelValues.get('f1')).toEqual([10, 20]);
+        expect(state().isDirty).toBe(false);
+      });
+    });
+
     describe('fixtures that were removed before do not come back', () => {
       const removeAll = () => ['f1', 'f2'].forEach(remove);
       const removeAllAndAddF3 = () => {

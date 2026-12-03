@@ -1201,6 +1201,8 @@ export default function LookEditorLayout({
   // Discard local changes and reset to server state
   const handleDiscardChanges = useCallback(() => {
     setLocalFixtureValues(new Map());
+    // The switches are loaded again too, so compare with those from now on
+    initialActiveChannelsSet.current = false;
     setSaveMessage(null);
     clearHistory();
   }, [clearHistory]);

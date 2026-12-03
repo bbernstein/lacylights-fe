@@ -63,19 +63,22 @@ export default function CreateLookModal({ isOpen, onClose, projectId, onLookCrea
       };
     });
 
-    // The list on the screen can be old: leave out fixtures that no longer exist
-    const currentIds = await fetchProjectFixtureIds(client, projectId);
-    await createLook({
-      variables: {
-        input: {
-          name,
-          description: description || undefined,
-          projectId,
-          fixtureValues: splitByCurrentFixtures(fixtureValues, currentIds).kept,
+    try {
+      // The list on the screen can be old: leave out fixtures that no longer exist
+      const currentIds = await fetchProjectFixtureIds(client, projectId);
+      await createLook({
+        variables: {
+          input: {
+            name,
+            description: description || undefined,
+            projectId,
+            fixtureValues: splitByCurrentFixtures(fixtureValues, currentIds).kept,
+          },
         },
-      },
-    });
-    setCreating(false);
+      });
+    } finally {
+      setCreating(false);
+    }
   };
 
   const handleClose = () => {
