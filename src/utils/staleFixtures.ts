@@ -175,6 +175,22 @@ export function findEditedFixtureIds(
 }
 
 /**
+ * Submitted fixtures whose edits a recovery keeps and that the refetched look
+ * may lack: edited ones, and ones that were not in the loaded look.
+ */
+export function findKeptFixtureIds(
+  submitted: readonly { fixtureId: string }[],
+  lookValues: readonly LookValue[],
+  editedIds: ReadonlySet<string>,
+  deletedIds: readonly string[]
+): string[] {
+  const lookIds = new Set(lookValues.map((value) => value.fixture.id));
+  return submitted
+    .map(({ fixtureId }) => fixtureId)
+    .filter((id) => !deletedIds.includes(id) && (editedIds.has(id) || !lookIds.has(id)));
+}
+
+/**
  * Which submitted fixtures no longer exist. Without an ID list, a fixture counts
  * as missing only if it was in the old look and is gone from the refetched one,
  * so a pending add is never mistaken for a deleted fixture. It may also just have

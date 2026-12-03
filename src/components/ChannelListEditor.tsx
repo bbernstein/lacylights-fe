@@ -37,6 +37,7 @@ import {
   fetchProjectFixtureIds,
   findEditedFixtureIds,
   findFixturesDeletedElsewhere,
+  findKeptFixtureIds,
   findRestoredValues,
   getSaveErrorMessage,
   isMissingFixtureError,
@@ -574,6 +575,19 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     [lookData?.look, deletedFixtureIds]
   );
 
+  // Fixtures to add to the look: the selected ones, and those that left the look
+  // but whose edits a recovery kept. The parent holds those edits, so they also
+  // survive when this list is closed and opened again.
+  const keptEditedFixtureIds = sharedState?.keptEditedFixtureIds;
+  const pendingAddIds = useMemo(() => {
+    if (!keptEditedFixtureIds?.size) return selectedFixturesToAdd;
+    const lookIds = new Set(look?.fixtureValues.map((fv: LookFixtureValue) => fv.fixture.id));
+    const keptIds = Array.from(keptEditedFixtureIds).filter(
+      id => !lookIds.has(id) && channelValues.has(id)
+    );
+    return new Set([...selectedFixturesToAdd, ...keptIds]);
+  }, [keptEditedFixtureIds, selectedFixturesToAdd, look, channelValues]);
+
   // Compute local dirty state (name/description changes, fixture add/remove)
   const localDirtyState = useMemo(() => {
     // Check if name or description changed
@@ -581,10 +595,10 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     if (lookDescription !== initialLookDescription) return true;
 
     // Check if any fixtures were added or removed
-    if (selectedFixturesToAdd.size > 0 || removedFixtures.size > 0) return true;
+    if (pendingAddIds.size > 0 || removedFixtures.size > 0) return true;
 
     return false;
-  }, [lookName, lookDescription, initialLookName, initialLookDescription, selectedFixturesToAdd, removedFixtures]);
+  }, [lookName, lookDescription, initialLookName, initialLookDescription, pendingAddIds, removedFixtures]);
 
   // Combined dirty state - when using shared state, combine local dirty with parent's isDirty
   const isDirty = useMemo(() => {
@@ -1352,9 +1366,9 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     const existingFixtureIds = new Set(fixtures.map((fv: LookFixtureValue) => fv.fixture.id));
 
     // Add newly selected fixtures (only if they don't already exist in the look)
-    if (selectedFixturesToAdd.size > 0 && projectFixturesData?.project?.fixtures) {
+    if (pendingAddIds.size > 0 && projectFixturesData?.project?.fixtures) {
       let nextLookOrder = fixtures.length + 1; // Start from the next available position
-      selectedFixturesToAdd.forEach(fixtureId => {
+      pendingAddIds.forEach(fixtureId => {
         // Skip if fixture already exists in the look (prevents duplicates after save)
         if (existingFixtureIds.has(fixtureId)) {
           return;
@@ -1375,19 +1389,19 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     }
 
     return fixtures;
-  }, [look, removedFixtures, selectedFixturesToAdd, projectFixturesData]);
+  }, [look, removedFixtures, pendingAddIds, projectFixturesData]);
 
   const handleRemoveFixture = (fixtureId: string) => {
     // Get current channel values for undo
     const currentValues = channelValues.get(fixtureId);
-    const wasInSelectedToAdd = selectedFixturesToAdd.has(fixtureId);
+    const wasPendingAdd = pendingAddIds.has(fixtureId);
 
     // Check current look state to determine if this fixture already exists on the server.
-    // A fixture is "new" only if it's in selectedFixturesToAdd AND not in look.fixtureValues.
+    // A fixture is "new" only if it's a pending add AND not in look.fixtureValues.
     const existsInLook = !!look?.fixtureValues?.some(
       (fv: LookFixtureValue) => fv.fixture.id === fixtureId
     );
-    const wasNewFixture = wasInSelectedToAdd && !existsInLook;
+    const wasNewFixture = wasPendingAdd && !existsInLook;
 
     // Push to undo stack - use parent's stack when in shared state mode
     const fixtureDelta: FixtureDelta = {
@@ -1414,6 +1428,18 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
       newSet.delete(fixtureId);
       return newSet;
     });
+  };
+
+  // Uncheck fixtures in the add panel. If the parent already holds values for one,
+  // it is in the list, so this removes it as the list's remove button does;
+  // otherwise a save in the parent would still send it.
+  const uncheckFixtures = (fixtureIds: string[]) => {
+    setSelectedFixturesToAdd(prev => new Set(Array.from(prev).filter(id => !fixtureIds.includes(id))));
+    if (sharedState) {
+      fixtureIds
+        .filter(id => pendingAddIds.has(id) && channelValues.has(id))
+        .forEach(handleRemoveFixture);
+    }
   };
 
   const handleAddFixtures = () => {
@@ -1628,6 +1654,8 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
       lookId: look?.id,
       fixtureValues: [...fixtureValues, ...restoredValues],
       lookFixtureValues: look?.fixtureValues ?? [],
+      name: lookName,
+      description: lookDescription,
     };
   };
 
@@ -1646,6 +1674,9 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     setSaveMessage(null);
 
     const projectId = look.project?.id;
+    // The reply to the ID query also makes the editor forget pending adds that
+    // were deleted, so remember them now for the notice and the parent's cleanup
+    const pendingAddIdsAtSave = Array.from(pendingAddIds);
     let submitted: SubmittedFixtureValue[] = [];
     let droppedIds: string[] = [];
     let lookFixtureValues: LookFixtureValue[] = [];
@@ -1664,13 +1695,17 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
         saveInput.fixtureValues,
         currentIds
       ));
+      const deletedAddIds = pendingAddIdsAtSave.filter(id => currentIds !== null && !currentIds.has(id));
+      droppedIds = Array.from(new Set([...droppedIds, ...deletedAddIds]));
 
       await updateLook({
         variables: {
           id: look.id,
           input: {
-            name: lookName,
-            description: lookDescription || undefined,
+            // A look needs a name, so one that is empty while it is being retyped
+            // is not sent
+            name: saveInput.name.trim() ? saveInput.name : lookName,
+            description: saveInput.description || undefined,
             fixtureValues: submitted,
           },
         },
@@ -1709,11 +1744,13 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
           removeDeletedFixtures([...droppedIds, ...deletedIds]);
         }
         // An edited fixture that someone only took out of the look becomes a
-        // pending add, so its edits stay. If it is still in the look, the effect
-        // that clears saved pending adds removes it again.
-        const keptEditedIds = Array.from(editedIds).filter(id => !deletedIds.includes(id));
-        if (keptEditedIds.length > 0) {
-          setSelectedFixturesToAdd(prev => new Set([...prev, ...keptEditedIds]));
+        // pending add, so its edits stay. If it is still in the look, it is not
+        // added (parent), or the effect that clears saved pending adds removes it.
+        const keptIds = findKeptFixtureIds(submitted, lookFixtureValues, editedIds, deletedIds);
+        if (sharedState) {
+          sharedState.onEditsKept(keptIds);
+        } else if (keptIds.length > 0) {
+          setSelectedFixturesToAdd(prev => new Set([...prev, ...keptIds]));
         }
       }
       setSaveMessage({
@@ -2166,9 +2203,9 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
               <div className="flex items-center justify-between mb-3">
                 <h4 className="text-sm font-medium text-gray-900 dark:text-white">
                   Available Fixtures
-                  {selectedFixturesToAdd.size > 0 && (
+                  {pendingAddIds.size > 0 && (
                     <span className="ml-2 text-xs font-normal text-blue-400">
-                      ({selectedFixturesToAdd.size} selected)
+                      ({pendingAddIds.size} selected)
                     </span>
                   )}
                 </h4>
@@ -2176,14 +2213,14 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
                   <label className="flex items-center space-x-2 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={selectedFixturesToAdd.size === availableFixtures.length}
+                      checked={pendingAddIds.size === availableFixtures.length}
                       onChange={(e) => {
                         if (e.target.checked) {
                           // Select all
                           setSelectedFixturesToAdd(new Set(availableFixtures.map((f: FixtureInstance) => f.id)));
                         } else {
                           // Deselect all
-                          setSelectedFixturesToAdd(new Set());
+                          uncheckFixtures(Array.from(pendingAddIds));
                         }
                         setLastClickedFixtureIndex(null);
                       }}
@@ -2205,38 +2242,27 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
                       >
                         <input
                           type="checkbox"
-                          checked={selectedFixturesToAdd.has(fixture.id)}
+                          checked={pendingAddIds.has(fixture.id)}
                           onChange={(e) => {
                             const isChecked = e.target.checked;
                             const isShiftClick = (e.nativeEvent as MouseEvent).shiftKey;
 
-                            setSelectedFixturesToAdd(prev => {
-                              const newSet = new Set(prev);
+                            // Normal click - toggle single fixture
+                            let toggledIds = [fixture.id];
+                            // Handle shift-click for range selection
+                            if (isShiftClick && lastClickedFixtureIndex !== null && lastClickedFixtureIndex !== index) {
+                              const start = Math.min(lastClickedFixtureIndex, index);
+                              const end = Math.max(lastClickedFixtureIndex, index);
+                              toggledIds = availableFixtures
+                                .slice(start, end + 1)
+                                .map((f: FixtureInstance) => f.id);
+                            }
 
-                              // Handle shift-click for range selection
-                              if (isShiftClick && lastClickedFixtureIndex !== null && lastClickedFixtureIndex !== index) {
-                                const start = Math.min(lastClickedFixtureIndex, index);
-                                const end = Math.max(lastClickedFixtureIndex, index);
-
-                                // Select/deselect all fixtures in range
-                                for (let i = start; i <= end; i++) {
-                                  if (isChecked) {
-                                    newSet.add(availableFixtures[i].id);
-                                  } else {
-                                    newSet.delete(availableFixtures[i].id);
-                                  }
-                                }
-                              } else {
-                                // Normal click - toggle single fixture
-                                if (isChecked) {
-                                  newSet.add(fixture.id);
-                                } else {
-                                  newSet.delete(fixture.id);
-                                }
-                              }
-
-                              return newSet;
-                            });
+                            if (isChecked) {
+                              setSelectedFixturesToAdd(prev => new Set([...prev, ...toggledIds]));
+                            } else {
+                              uncheckFixtures(toggledIds);
+                            }
 
                             // Update last clicked index
                             setLastClickedFixtureIndex(index);
@@ -2268,10 +2294,10 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
                     <button
                       type="button"
                       onClick={handleAddFixtures}
-                      disabled={selectedFixturesToAdd.size === 0}
+                      disabled={pendingAddIds.size === 0}
                       className="px-3 py-1.5 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
-                      Add {selectedFixturesToAdd.size > 0 && `(${selectedFixturesToAdd.size})`}
+                      Add {pendingAddIds.size > 0 && `(${pendingAddIds.size})`}
                     </button>
                   </div>
                 </>

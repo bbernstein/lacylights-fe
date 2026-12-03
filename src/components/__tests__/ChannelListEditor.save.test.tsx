@@ -21,6 +21,12 @@ jest.mock('@/hooks/useCurrentActiveLook', () => ({
   useCurrentActiveLook: () => ({ currentActiveLook: null }),
 }));
 
+jest.mock('../LayoutCanvas', () => {
+  return function MockLayoutCanvas() {
+    return <div data-testid="layout-canvas" />;
+  };
+});
+
 jest.mock('@/hooks/useMediaQuery', () => ({
   useIsMobile: jest.fn(() => false),
 }));
@@ -64,18 +70,26 @@ describe('ChannelListEditor save', () => {
   const parentSaveButton = () => screen.getByTestId('look-editor-bottom-actions-save-button');
 
   const renderLayout = async () => {
-    render(
+    const tree = (mode: 'channels' | 'layout') => (
       <ApolloProvider client={server.client}>
         <LookEditorLayout
           lookId="look-1"
-          mode="channels"
+          mode={mode}
           onClose={onClose}
           onToggleMode={jest.fn()}
         />
       </ApolloProvider>
     );
+    const view = render(tree('channels'));
     await waitFor(() => expect(nameInput()).toHaveValue('Test Look'));
     await settle();
+    return {
+      /** As the browser's Back and Forward do, which ask nothing. */
+      setMode: async (mode: 'channels' | 'layout') => {
+        view.rerender(tree(mode));
+        await settle();
+      },
+    };
   };
 
   const renderAlone = async (
@@ -499,6 +513,381 @@ describe('ChannelListEditor save', () => {
         { offset: 0, value: 77 },
         { offset: 1, value: 20 },
       ]);
+    });
+  });
+
+  /** The look as the server has it now, as after a change elsewhere. */
+  const reloadLook = async () => {
+    await act(async () => {
+      await server.client.query({
+        query: GET_LOOK,
+        variables: { id: 'look-1' },
+        fetchPolicy: 'network-only',
+      });
+    });
+    await settle();
+  };
+
+  describe('a pending add that was deleted before the save (A)', () => {
+    it('is left out, says so, and leaves the editor clean', async () => {
+      await renderLayout();
+      await addF3();
+      server.deleteFixture('f3');
+
+      await save();
+
+      expect(sentIds(0)).toEqual(['f1', 'f2']);
+      expectMessage(STALE_NOTICE, 'status');
+      expectClean();
+      await expectBackCloses();
+    });
+
+    it('is forgotten in the parent too when the save is rejected', async () => {
+      await renderLayout();
+      await addF3();
+      server.deleteFixture('f3');
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await save();
+      expectMessage(STALE_ERROR);
+      server.failFixtureIdQuery = true;
+
+      await saveInParent();
+
+      expect(sentIds(1)).toEqual(['f1']);
+      expectNoMessage();
+    });
+
+    it('shows no notice when the fixture IDs are not available', async () => {
+      await renderLayout();
+      await addF3();
+      server.failFixtureIdQuery = true;
+
+      await save();
+
+      expect(sentIds(0)).toEqual(['f1', 'f2', 'f3']);
+      expectNoMessage();
+    });
+  });
+
+  describe('edits that a recovery kept (B)', () => {
+    /** f1 has edits and leaves the look, and a save fails because of f2. */
+    const keepF1 = async (saveOnce = saveInParent) => {
+      await expandF1();
+      setF1(0, 99);
+      server.removeFromLook('f1');
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await saveOnce();
+      expect(rows()).toEqual(['f1']);
+      expect(f1Input(0)).toHaveValue(99);
+    };
+    const F1_VALUES = [
+      { offset: 0, value: 99 },
+      { offset: 1, value: 20 },
+    ];
+    const expectF1Saved = async () => {
+      await save();
+      expect(sentIds(1)).toEqual(['f1']);
+      expect(sentChannels(1, 'f1')).toEqual(F1_VALUES);
+      expectNoMessage();
+      expect(rows()).toEqual(['f1']);
+      expectClean();
+    };
+
+    it.each([
+      ['known', false],
+      ['not available', true],
+    ])('are saved after a recovery in the parent, IDs %s', async (_ids, failFixtureIdQuery) => {
+      await renderLayout();
+      server.failFixtureIdQuery = failFixtureIdQuery;
+      await keepF1();
+      expectMessage(STALE_ERROR);
+
+      await expectF1Saved();
+    });
+
+    it('are saved when the recovery ran while the layout was open', async () => {
+      const { setMode } = await renderLayout();
+      await expandF1();
+      setF1(0, 99);
+      await setMode('layout');
+      server.removeFromLook('f1');
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await saveInParent();
+      await setMode('channels');
+      expect(rows()).toEqual(['f1']);
+
+      await expectF1Saved();
+    });
+
+    it('are saved after a recovery in the channel list that was closed and opened', async () => {
+      const { setMode } = await renderLayout();
+      await keepF1(save);
+      await setMode('layout');
+      await setMode('channels');
+      expect(rows()).toEqual(['f1']);
+
+      await expectF1Saved();
+    });
+
+    it('include a pending add that the channel list no longer knows', async () => {
+      const { setMode } = await renderLayout();
+      await addF3();
+      await setMode('layout');
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await saveInParent();
+      await setMode('channels');
+
+      await save();
+
+      expect(sentIds(1)).toEqual(['f1', 'f3']);
+      expectClean();
+    });
+
+    it('include a fixture that had left the look before the first save', async () => {
+      await renderLayout();
+      await expandF1();
+      setF1(0, 99);
+      server.removeFromLook('f1');
+      await reloadLook();
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await saveInParent();
+      expect(rows()).toEqual(['f1']);
+
+      await expectF1Saved();
+    });
+
+    it('are sent once when the fixture is still in the look', async () => {
+      await renderLayout();
+      await expandF1();
+      setF1(0, 99);
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await saveInParent();
+      expect(rows()).toEqual(['f1']);
+      await openAddFixtures();
+      // Not a pending add
+      expect(screen.queryByText('(1 selected)')).not.toBeInTheDocument();
+
+      await expectF1Saved();
+    });
+
+    it('are sent once when the fixture comes back into the look', async () => {
+      await renderLayout();
+      await keepF1();
+      server.restoreToLook('f1');
+      await reloadLook();
+      expect(rows()).toEqual(['f1']);
+
+      await expectF1Saved();
+    });
+
+    it('are left out, with a notice, when the fixture is deleted before the next save', async () => {
+      await renderLayout();
+      await keepF1();
+      server.deleteFixture('f1');
+
+      await save();
+
+      expect(sentIds(1)).toEqual([]);
+      expectMessage(STALE_NOTICE, 'status');
+      expectClean();
+    });
+
+    it('are not in the way of Cancel in the add panel', async () => {
+      await renderLayout();
+      await keepF1();
+      await openAddFixtures();
+      expect(screen.getByText('(1 selected)')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(rows()).toEqual(['f1']);
+
+      await expectF1Saved();
+    });
+
+    const f1Checkbox = () => screen.getByRole('checkbox', { name: /Fixture f1/ });
+    const uncheckF1 = async () => {
+      await openAddFixtures();
+      expect(f1Checkbox()).toBeChecked();
+      await user.click(f1Checkbox());
+    };
+
+    describe.each([
+      ['unchecked', uncheckF1],
+      [
+        'unchecked with Select All',
+        async () => {
+          await openAddFixtures();
+          const selectAll = screen.getByRole('checkbox', { name: 'Select All' });
+          await user.click(selectAll);
+          await user.click(selectAll);
+        },
+      ],
+      ['removed from the list', () => user.click(screen.getByTitle('Remove from look'))],
+    ])('of a fixture that the user then %s', (_label, deselect) => {
+      it.each([
+        ['Save Changes', save],
+        ['the save button of the parent', saveInParent],
+      ])('stay out, also in a save with %s', async (_button, saveAgain) => {
+        const { setMode } = await renderLayout();
+        await keepF1();
+        await deselect();
+        expect(rows()).toEqual([]);
+
+        await rename();
+        expect(rows()).toEqual([]);
+        await reloadLook();
+        expect(rows()).toEqual([]);
+        await setMode('layout');
+        await setMode('channels');
+        expect(rows()).toEqual([]);
+
+        await saveAgain();
+        expect(sentIds(1)).toEqual([]);
+        await save();
+        expect(sentIds(2)).toEqual([]);
+        expect(rows()).toEqual([]);
+      });
+
+      it('stay out of a save that is rejected again', async () => {
+        await renderLayout();
+        await keepF1();
+        await deselect();
+        server.nextUpdateError = GO_FOREIGN_KEY_ERROR;
+        await saveInParent();
+
+        expect(sentIds(1)).toEqual([]);
+        expect(rows()).toEqual([]);
+        await save();
+        expect(sentIds(2)).toEqual([]);
+      });
+
+      it('come back with undo, and go away again with redo', async () => {
+        await renderLayout();
+        await keepF1();
+        await deselect();
+
+        await user.click(screen.getByTitle('Undo (Cmd+Z)'));
+        expect(rows()).toContain('f1');
+        await user.click(screen.getByTitle('Redo (Cmd+Shift+Z)'));
+        await settle();
+        expect(rows()).not.toContain('f1');
+        await user.click(screen.getByTitle('Undo (Cmd+Z)'));
+
+        await save();
+
+        expect(sentChannels(1, 'f1')).toEqual(F1_VALUES);
+      });
+    });
+
+    it('do not bring back a pending add that the user had unchecked before', async () => {
+      await renderLayout();
+      await expandF1();
+      setF1(0, 99);
+      await addF3();
+      await openAddFixtures();
+      await user.click(screen.getByRole('checkbox', { name: /Fixture f3/ }));
+      expect(rows()).toEqual(['f1', 'f2']);
+      server.deleteFixturesOnNextUpdate(['f2']);
+
+      await saveInParent();
+
+      expect(sentIds(0)).toEqual(['f1', 'f2']);
+      expect(rows()).toEqual(['f1']);
+    });
+
+    it('end with one click on Select All when all available fixtures are checked', async () => {
+      await renderLayout();
+      server.deleteFixture('f3');
+      await keepF1();
+      await openAddFixtures();
+      const selectAll = screen.getByRole('checkbox', { name: 'Select All' });
+      expect(selectAll).toBeChecked();
+
+      await user.click(selectAll);
+
+      expect(rows()).toEqual([]);
+      await save();
+      expect(sentIds(1)).toEqual([]);
+    });
+
+    it('do not bring back a fixture that was checked but never added, then unchecked', async () => {
+      await renderLayout();
+      await openAddFixtures();
+      await user.click(screen.getByRole('checkbox', { name: /Fixture f3/ }));
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await save();
+      expect(sentIds(0)).toEqual(['f1', 'f2', 'f3']);
+      expect(rows()).toEqual(['f1', 'f3']);
+
+      await user.click(screen.getByRole('checkbox', { name: /Fixture f3/ }));
+
+      expect(rows()).toEqual(['f1']);
+      await save();
+      expect(sentIds(1)).toEqual(['f1']);
+    });
+
+    it('stay in the parent when a range that includes an unchecked fixture is unchecked', async () => {
+      await renderLayout();
+      await user.click(screen.getAllByTitle('Expand channel sliders')[1]);
+      fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '88' } });
+      server.removeFromLook('f1');
+      server.removeFromLook('f2');
+      await reloadLook();
+      await openAddFixtures();
+      await user.click(screen.getByRole('checkbox', { name: /Fixture f3/ }));
+      await user.click(screen.getByRole('checkbox', { name: /Fixture f1/ }));
+      expect(screen.getByRole('checkbox', { name: /Fixture f2/ })).not.toBeChecked();
+
+      await user.keyboard('{Shift>}');
+      await user.click(screen.getByRole('checkbox', { name: /Fixture f3/ }));
+      await user.keyboard('{/Shift}');
+      expect(rows()).toEqual([]);
+
+      await saveInParent();
+      expect(sentIds(0)).toEqual(['f2']);
+      expect(sentChannels(0, 'f2')?.[0]).toEqual({ offset: 0, value: 88 });
+    });
+
+    it('do not bring back a pending add that was undone', async () => {
+      await renderLayout();
+      await addF3();
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await saveInParent();
+      expect(rows()).toEqual(['f1', 'f3']);
+
+      await user.click(screen.getByTitle('Undo (Cmd+Z)'));
+      expect(rows()).toEqual(['f1']);
+      await save();
+
+      expect(sentIds(1)).toEqual(['f1']);
+    });
+  });
+
+  describe('name and description typed during the fixture ID query (C)', () => {
+    const typeDuringIdQuery = async (name: string, description: string) => {
+      await renderLayout();
+      await rename();
+      server.fixtureIdsDelayMs = 20;
+      fireEvent.click(saveButton());
+      fireEvent.change(nameInput(), { target: { value: name } });
+      fireEvent.change(descriptionInput(), { target: { value: description } });
+      await waitFor(() => expect(server.updateCalls).toHaveLength(1));
+      await settle();
+    };
+
+    it('are part of the save', async () => {
+      await typeDuringIdQuery('Newer name', 'Newer description');
+
+      expect(server.updateCalls[0].input.name).toBe('Newer name');
+      expect(server.updateCalls[0].input.description).toBe('Newer description');
+      expect(nameInput()).toHaveValue('Newer name');
+      expect(descriptionInput()).toHaveValue('Newer description');
+    });
+
+    it('never send an empty name: the last valid one is used', async () => {
+      await typeDuringIdQuery('  ', 'Newer description');
+
+      expect(server.updateCalls[0].input.name).toBe('New name');
+      expect(server.updateCalls[0].input.description).toBe('Newer description');
     });
   });
 

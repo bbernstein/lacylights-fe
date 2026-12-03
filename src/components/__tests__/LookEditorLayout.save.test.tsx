@@ -588,6 +588,103 @@ describe('LookEditorLayout save', () => {
     });
   });
 
+  describe('edits that a recovery kept (B)', () => {
+    const kept = () => Array.from(state().keptEditedFixtureIds ?? []);
+    const keepF1 = async () => {
+      server.removeFromLook('f1');
+      await failSaveBecauseF2WasDeleted();
+      expect(kept()).toEqual(['f1']);
+    };
+
+    it('are not set without a recovery', async () => {
+      await renderEditor();
+      edit('f1', 0, 99);
+      server.nextUpdateError = 'look not found: look-1';
+      await clickSave();
+      await expectMessage('look not found: look-1');
+
+      expect(kept()).toEqual([]);
+    });
+
+    it('do not include deleted, unedited or left-out fixtures', async () => {
+      await renderEditor();
+      edit('f2', 0, 88);
+      edit('f3', 0, 10);
+      server.deleteFixture('f3');
+      server.deleteFixturesOnNextUpdate(['f2']);
+      await clickSave();
+      await expectMessage(STALE_ERROR);
+
+      expect(kept()).toEqual([]);
+    });
+
+    it('are cleared by Discard', async () => {
+      await renderEditor();
+      await keepF1();
+
+      await user.click(screen.getByText('2D Layout'));
+      await user.click(await screen.findByTestId('unsaved-changes-discard-button'));
+      await settle();
+
+      expect(kept()).toEqual([]);
+    });
+
+    it('are cleared by a good save', async () => {
+      await renderEditor();
+      await keepF1();
+
+      await clickSave();
+      await expectSaved();
+      await settle();
+
+      expect(sentIds(1)).toEqual(['f1']);
+      expect(kept()).toEqual([]);
+    });
+
+    it('are cleared by a good save in the channel list, but not if the reload fails', async () => {
+      await renderEditor();
+      await keepF1();
+      server.failNextGetLook = true;
+      await act(() => state().onRecoveredSave());
+      expect(kept()).toEqual(['f1']);
+
+      await act(() => state().onRecoveredSave());
+
+      expect(kept()).toEqual([]);
+    });
+
+    it('stay when the next save fails for another reason', async () => {
+      await renderEditor();
+      await keepF1();
+      server.nextUpdateError = 'look not found: look-1';
+      await clickSave();
+      await expectMessage('look not found: look-1');
+
+      expect(kept()).toEqual(['f1']);
+    });
+
+    it('add up over recoveries in either editor', async () => {
+      await renderEditor();
+      await keepF1();
+
+      act(() => state().onEditsKept(['f3']));
+
+      expect(kept()).toEqual(['f1', 'f3']);
+    });
+
+    it.each([
+      ['removes the fixture', () => state().onRemoveFixture('f1')],
+      ['undoes an add', () => state().onDeleteFixtureValues('f1')],
+    ])('end when the channel list %s', async (_label, deselect) => {
+      await renderEditor();
+      await keepF1();
+
+      act(deselect);
+
+      expect(kept()).toEqual([]);
+    });
+  });
+
   describe('selection after a save that left out a fixture (T15)', () => {
     it('forgets the deleted fixture in the selection and the highlight', async () => {
       const { setMode } = await renderEditor();

@@ -31,6 +31,7 @@ import {
   fetchProjectFixtureIds,
   findEditedFixtureIds,
   findFixturesDeletedElsewhere,
+  findKeptFixtureIds,
   findRestoredValues,
   getSaveErrorMessage,
   isMissingFixtureError,
@@ -116,6 +117,13 @@ export interface SharedEditorState {
   saveStatus: "idle" | "saving" | "saved" | "error";
   /** Fixtures that a recovery removed; not shown or sent until the next save or Discard */
   deletedFixtureIds: ReadonlySet<string>;
+  /**
+   * Fixtures whose edits a recovery in either editor kept, also if they are no
+   * longer in the look; until the next save or Discard
+   */
+  keptEditedFixtureIds?: ReadonlySet<string>;
+  /** Report the fixtures whose edits a recovery kept */
+  onEditsKept: (fixtureIds: string[]) => void;
   /** Remove fixtures that were deleted elsewhere; keeps all other edits */
   onFixturesDeleted: (fixtureIds: string[]) => void;
   /** Protect unsaved channel on/off changes; call before refetching the look in a recovery */
@@ -238,6 +246,19 @@ export default function LookEditorLayout({
   const [deletedFixtureIds, setDeletedFixtureIds] = useState<
     ReadonlySet<string>
   >(new Set());
+  // Fixtures whose edits a recovery kept. The channel list shows and saves them
+  // even if they are no longer in the look.
+  const [keptEditedFixtureIds, setKeptEditedFixtureIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
+  const handleEditsKept = useCallback((fixtureIds: string[]) => {
+    setKeptEditedFixtureIds((prev) => new Set([...prev, ...fixtureIds]));
+  }, []);
+  const forgetKeptEdits = useCallback((fixtureId: string) => {
+    setKeptEditedFixtureIds(
+      (prev) => new Set(Array.from(prev).filter((id) => id !== fixtureId)),
+    );
+  }, []);
 
   // Copy/paste state
   const [copiedChannelValues, setCopiedChannelValues] = useState<
@@ -939,6 +960,7 @@ export default function LookEditorLayout({
 
   // Handle removing a fixture from the look
   const handleRemoveFixture = useCallback((fixtureId: string) => {
+    forgetKeptEdits(fixtureId);
     setRemovedFixtureIds((prev) => new Set([...prev, fixtureId]));
     // Also remove from local fixture values if present
     setLocalFixtureValues((prev) => {
@@ -952,7 +974,7 @@ export default function LookEditorLayout({
       newMap.delete(fixtureId);
       return newMap;
     });
-  }, []);
+  }, [forgetKeptEdits]);
 
   const handleUnremoveFixture = useCallback(
     (fixtureId: string) => {
@@ -992,12 +1014,13 @@ export default function LookEditorLayout({
 
   // Delete fixture channel values (for undo of fixture add)
   const handleDeleteFixtureValues = useCallback((fixtureId: string) => {
+    forgetKeptEdits(fixtureId);
     setLocalFixtureValues((prev) => {
       const newMap = new Map(prev);
       newMap.delete(fixtureId);
       return newMap;
     });
-  }, []);
+  }, [forgetKeptEdits]);
 
   // Protect unsaved channel on/off changes while the look is refetched
   const handleBeforeRecoveryRefetch = useCallback(() => {
@@ -1042,6 +1065,7 @@ export default function LookEditorLayout({
   const resetLocalEditState = useCallback(() => {
     preserveActiveChannelsRef.current = false;
     setDeletedFixtureIds(new Set());
+    setKeptEditedFixtureIds(new Set());
     setLocalFixtureValues(new Map());
     setRemovedFixtureIds(new Set());
     // Reset initial active channels so next change tracking starts fresh
@@ -1180,15 +1204,16 @@ export default function LookEditorLayout({
         // A fixture may have been deleted between the check and the save
         if (isMissingFixtureError(error)) {
           handleBeforeRecoveryRefetch();
+          const editedIds = findEditedFixtureIds(
+            updatedFixtureValues,
+            look.fixtureValues,
+          );
           const deletedIds = await findFixturesDeletedElsewhere(client, {
             lookId,
             projectId,
             submittedIds: updatedFixtureValues.map((value) => value.fixtureId),
             previousLookIds: existingFixtureIds,
-            editedIds: findEditedFixtureIds(
-              updatedFixtureValues,
-              look.fixtureValues,
-            ),
+            editedIds,
           });
           // The fixtures left out before the save are gone too, but they can't
           // be the reason why the server rejected it
@@ -1196,6 +1221,14 @@ export default function LookEditorLayout({
           if (staleFixturesRemoved || droppedIds.length > 0) {
             pruneDeletedFixtures([...droppedIds, ...deletedIds]);
           }
+          handleEditsKept(
+            findKeptFixtureIds(
+              updatedFixtureValues,
+              look.fixtureValues,
+              editedIds,
+              deletedIds,
+            ),
+          );
         }
         throw error;
       }
@@ -1249,6 +1282,7 @@ export default function LookEditorLayout({
     clearHistory,
     refetchLook,
     handleBeforeRecoveryRefetch,
+    handleEditsKept,
     pruneDeletedFixtures,
     deselectFixtures,
     resetLocalEditState,
@@ -2190,6 +2224,8 @@ export default function LookEditorLayout({
               onSave: handleSaveLook,
               saveStatus,
               deletedFixtureIds,
+              keptEditedFixtureIds,
+              onEditsKept: handleEditsKept,
               onFixturesDeleted: pruneDeletedFixtures,
               onBeforeRecoveryRefetch: handleBeforeRecoveryRefetch,
               isRecoveryPending,

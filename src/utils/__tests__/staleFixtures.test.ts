@@ -8,6 +8,7 @@ import {
   fetchProjectFixtureIds,
   findEditedFixtureIds,
   findFixturesDeletedElsewhere,
+  findKeptFixtureIds,
   findMissingFixtureIds,
   findRestoredValues,
   getSaveErrorMessage,
@@ -188,6 +189,22 @@ describe('staleFixtures', () => {
 
     it('ignores fixtures that are not in the look', () => {
       expect(edited('f3', [{ offset: 0, value: 1 }])).toEqual([]);
+    });
+  });
+
+  describe('findKeptFixtureIds', () => {
+    const lookValues = ['f1', 'f2'].map((id) => ({ fixture: { id } }));
+
+    it.each([
+      ['an edited fixture', 'f1', ['f1'], [], ['f1']],
+      ['not an unedited fixture of the look', 'f1', [], [], []],
+      ['a fixture that is not in the look', 'f3', [], [], ['f3']],
+      ['not a deleted edited fixture', 'f1', ['f1'], ['f1'], []],
+      ['not a deleted pending add', 'f3', [], ['f3'], []],
+    ])('returns %s', (_label, fixtureId, edited, deleted, expected) => {
+      expect(
+        findKeptFixtureIds([{ fixtureId }], lookValues, new Set<string>(edited), deleted)
+      ).toEqual(expected);
     });
   });
 
