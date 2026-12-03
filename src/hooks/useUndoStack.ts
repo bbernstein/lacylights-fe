@@ -72,8 +72,6 @@ export interface UseUndoStackReturn {
   canRedo: boolean;
   /** Clear all undo/redo history */
   clearHistory: () => void;
-  /** Remove fixtures from all undo/redo actions; actions left empty are dropped */
-  forgetFixtures: (fixtureIds: string[]) => void;
   /** Current number of undo actions available */
   undoStackLength: number;
   /** Current number of redo actions available */
@@ -268,32 +266,6 @@ export function useUndoStack(options?: UseUndoStackOptions): UseUndoStackReturn 
   }, []);
 
   /**
-   * Remove fixtures from the history, so undo and redo can't bring them back.
-   * Typically called when fixtures were deleted elsewhere.
-   */
-  const forgetFixtures = useCallback((fixtureIds: string[]) => {
-    const forgotten = new Set(fixtureIds);
-    const withoutForgotten = <T extends { fixtureId: string }>(deltas: T[] | undefined) =>
-      deltas?.filter((delta) => !forgotten.has(delta.fixtureId));
-    const prune = (stack: UndoAction[]) =>
-      stack
-        .map((action) => ({
-          ...action,
-          channelDeltas: withoutForgotten(action.channelDeltas),
-          activeDeltas: withoutForgotten(action.activeDeltas),
-          fixtureDeltas: withoutForgotten(action.fixtureDeltas),
-        }))
-        .filter((action) =>
-          [action.channelDeltas, action.activeDeltas, action.fixtureDeltas].some(
-            (deltas) => deltas && deltas.length > 0
-          )
-        );
-    undoStackRef.current = prune(undoStackRef.current);
-    redoStackRef.current = prune(redoStackRef.current);
-    setVersion((v) => v + 1);
-  }, []);
-
-  /**
    * Peek at the top of the undo stack without popping.
    * Returns null if stack is empty.
    */
@@ -320,7 +292,6 @@ export function useUndoStack(options?: UseUndoStackOptions): UseUndoStackReturn 
     canUndo: undoStackRef.current.length > 0,
     canRedo: redoStackRef.current.length > 0,
     clearHistory,
-    forgetFixtures,
     undoStackLength: undoStackRef.current.length,
     redoStackLength: redoStackRef.current.length,
   };

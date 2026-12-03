@@ -235,6 +235,8 @@ export function createFakeLookServer(): FakeLookServer {
         if (message) return { data: null, errors: [new GraphQLError(message)] };
         return reply({ updateLook: lookData() });
       }
+      case 'ActivateLook':
+        return reply({ setLookLive: true });
       case 'GetCurrentActiveLook':
         return reply({ currentActiveLook: null });
       case 'StartPreviewSession':

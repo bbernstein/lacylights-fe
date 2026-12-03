@@ -26,17 +26,11 @@ import { DataExportTable } from "@/generated/graphql";
 import { sparseToDense, denseToSparse } from "@/utils/channelConversion";
 import {
   SaveMessage,
-  STALE_FIXTURES_ERROR,
-  STALE_FIXTURES_NOTICE,
+  DELETED_FIXTURES_NOTICE,
+  RELOAD_FAILED_ERROR,
   fetchProjectFixtureIds,
-  findEditedFixtureIds,
-  findFixturesDeletedElsewhere,
-  findKeptFixtureIds,
-  findRestoredValues,
   getSaveErrorMessage,
-  isMissingFixtureError,
-  splitByCurrentFixtures,
-  withoutDeletedFixtures,
+  leaveOutDeletedFixtures,
 } from "@/utils/staleFixtures";
 import { useUndoStack, UndoDelta, UndoAction } from "@/hooks/useUndoStack";
 import { useStreamDock } from "@/contexts/StreamDockContext";
@@ -111,34 +105,10 @@ export interface SharedEditorState {
   onUnremoveFixture: (fixtureId: string) => void;
   /** Delete fixture channel values (for undo of fixture add) */
   onDeleteFixtureValues: (fixtureId: string) => void;
-  /** Save changes; true only if the save worked */
+  /** Save changes; true if the editor may close now */
   onSave: () => Promise<boolean>;
   /** Save status */
   saveStatus: "idle" | "saving" | "saved" | "error";
-  /** Fixtures that a recovery removed; not shown or sent until the next save or Discard */
-  deletedFixtureIds: ReadonlySet<string>;
-  /**
-   * Fixtures whose edits a recovery in either editor kept, also if they are no
-   * longer in the look; until the next save or Discard
-   */
-  keptEditedFixtureIds?: ReadonlySet<string>;
-  /** Report the fixtures whose edits a recovery kept */
-  onEditsKept: (fixtureIds: string[]) => void;
-  /** Remove fixtures that were deleted elsewhere; keeps all other edits */
-  onFixturesDeleted: (fixtureIds: string[]) => void;
-  /** Protect unsaved channel on/off changes; call before refetching the look in a recovery */
-  onBeforeRecoveryRefetch: () => void;
-  /** True if either editor started a recovery and no save has succeeded since */
-  isRecoveryPending: () => boolean;
-  /**
-   * Reload the look, then reset the local edits; call after a save that followed
-   * a recovery or left out deleted fixtures (droppedIds)
-   */
-  onRecoveredSave: (droppedIds?: string[]) => Promise<void>;
-  /** Result of the last save in either editor */
-  saveMessage: SaveMessage | null;
-  /** Set or clear the save message */
-  onSaveMessageChange: (message: SaveMessage | null) => void;
 }
 
 /**
@@ -234,31 +204,8 @@ export default function LookEditorLayout({
     "idle" | "saving" | "saved" | "error"
   >("idle");
   const saveStatusTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  // Text about the last save; shared with ChannelListEditor so there is only one
+  // Text about this editor's last save
   const [saveMessage, setSaveMessage] = useState<SaveMessage | null>(null);
-
-  // True from a recovery (a save was rejected because a fixture was deleted
-  // elsewhere) until the next successful save or Discard. Meanwhile a refetched
-  // look must not overwrite unsaved channel on/off changes.
-  const preserveActiveChannelsRef = useRef(false);
-  // Fixtures removed by a recovery. A look reply that was sent before the
-  // deletion can still arrive late, and must not bring them back.
-  const [deletedFixtureIds, setDeletedFixtureIds] = useState<
-    ReadonlySet<string>
-  >(new Set());
-  // Fixtures whose edits a recovery kept. The channel list shows and saves them
-  // even if they are no longer in the look.
-  const [keptEditedFixtureIds, setKeptEditedFixtureIds] = useState<
-    ReadonlySet<string>
-  >(new Set());
-  const handleEditsKept = useCallback((fixtureIds: string[]) => {
-    setKeptEditedFixtureIds((prev) => new Set([...prev, ...fixtureIds]));
-  }, []);
-  const forgetKeptEdits = useCallback((fixtureId: string) => {
-    setKeptEditedFixtureIds(
-      (prev) => new Set(Array.from(prev).filter((id) => id !== fixtureId)),
-    );
-  }, []);
 
   // Copy/paste state
   const [copiedChannelValues, setCopiedChannelValues] = useState<
@@ -283,7 +230,7 @@ export default function LookEditorLayout({
   const initialActiveChannelsSet = useRef(false);
 
   // Undo/redo stack
-  const { pushAction, undo, redo, peekUndo, peekRedo, canUndo, canRedo, clearHistory, forgetFixtures } =
+  const { pushAction, undo, redo, peekUndo, peekRedo, canUndo, canRedo, clearHistory } =
     useUndoStack({
       maxStackSize: 50,
       coalesceWindowMs: 500,
@@ -361,10 +308,7 @@ export default function LookEditorLayout({
     INITIALIZE_PREVIEW_WITH_LOOK,
   );
 
-  const look = useMemo(
-    () => withoutDeletedFixtures(lookData?.look, deletedFixtureIds),
-    [lookData?.look, deletedFixtureIds],
-  );
+  const look = lookData?.look;
 
   // Subscribe to fixture data changes for real-time updates (e.g., from undo/redo)
   // This triggers a refetch of the look data when fixture positions change.
@@ -440,12 +384,7 @@ export default function LookEditorLayout({
         });
         active.set(fv.fixture.id, activeSet);
       });
-      if (preserveActiveChannelsRef.current) {
-        // After a recovery: existing entries win over the server's
-        setActiveChannels((prev) => new Map([...active, ...prev]));
-      } else {
-        setActiveChannels(active);
-      }
+      setActiveChannels(active);
 
       // Also set initial active channels for dirty tracking (only on first load)
       // Use ref flag to handle edge case of look with zero active channels
@@ -941,6 +880,8 @@ export default function LookEditorLayout({
   // Toggle a channel's active state
   const handleToggleChannelActive = useCallback(
     (fixtureId: string, channelIndex: number, isActive: boolean) => {
+      // The reload after a save would undo it
+      if (saveStatus === "saving") return;
       setActiveChannels((prev) => {
         const newMap = new Map(prev);
         const fixtureSet = new Set(newMap.get(fixtureId) || []);
@@ -955,12 +896,11 @@ export default function LookEditorLayout({
       // Note: isDirty is computed from local vs server values
       // Toggling active channels affects what gets saved, but isn't tracked in isDirty
     },
-    [],
+    [saveStatus],
   );
 
   // Handle removing a fixture from the look
   const handleRemoveFixture = useCallback((fixtureId: string) => {
-    forgetKeptEdits(fixtureId);
     setRemovedFixtureIds((prev) => new Set([...prev, fixtureId]));
     // Also remove from local fixture values if present
     setLocalFixtureValues((prev) => {
@@ -974,7 +914,7 @@ export default function LookEditorLayout({
       newMap.delete(fixtureId);
       return newMap;
     });
-  }, [forgetKeptEdits]);
+  }, []);
 
   const handleUnremoveFixture = useCallback(
     (fixtureId: string) => {
@@ -1014,144 +954,54 @@ export default function LookEditorLayout({
 
   // Delete fixture channel values (for undo of fixture add)
   const handleDeleteFixtureValues = useCallback((fixtureId: string) => {
-    forgetKeptEdits(fixtureId);
     setLocalFixtureValues((prev) => {
       const newMap = new Map(prev);
       newMap.delete(fixtureId);
       return newMap;
     });
-  }, [forgetKeptEdits]);
-
-  // Protect unsaved channel on/off changes while the look is refetched
-  const handleBeforeRecoveryRefetch = useCallback(() => {
-    preserveActiveChannelsRef.current = true;
   }, []);
 
-  const isRecoveryPending = useCallback(
-    () => preserveActiveChannelsRef.current,
-    [],
-  );
-
-  const deselectFixtures = useCallback((fixtureIds: string[]) => {
-    const deselected = new Set(fixtureIds);
-    setSelectedFixtureIds(
-      (prev) => new Set(Array.from(prev).filter((id) => !deselected.has(id))),
-    );
-    setHighlightedFixtureId((prev) =>
-      prev !== null && deselected.has(prev) ? null : prev,
-    );
-  }, []);
-
-  // Remove fixtures that were deleted elsewhere; every other edit stays.
-  // A pending removal of such a fixture ends by itself: it is no longer in `look`.
-  // initialActiveChannels is left alone on purpose: the look then still counts
-  // as changed, so Save stays enabled.
-  const pruneDeletedFixtures = useCallback((fixtureIds: string[]) => {
-    setDeletedFixtureIds((prev) => new Set([...prev, ...fixtureIds]));
-
-    const deleted = new Set(fixtureIds);
-    const withoutDeletedKeys = <T,>(prev: Map<string, T>) =>
-      new Map(Array.from(prev).filter(([id]) => !deleted.has(id)));
-
-    setLocalFixtureValues(withoutDeletedKeys);
-    setActiveChannels(withoutDeletedKeys);
-    deselectFixtures(fixtureIds);
-    // Undo must not bring them back
-    forgetFixtures(fixtureIds);
-  }, [deselectFixtures, forgetFixtures]);
-
-  // Reset local state - the init effect repopulates it from the server data.
-  // Only call this once the hook has the fresh look.
-  const resetLocalEditState = useCallback(() => {
-    preserveActiveChannelsRef.current = false;
-    setDeletedFixtureIds(new Set());
-    setKeptEditedFixtureIds(new Set());
-    setLocalFixtureValues(new Map());
-    setRemovedFixtureIds(new Set());
-    // Reset initial active channels so next change tracking starts fresh
-    setInitialActiveChannels(new Map());
-    initialActiveChannelsSet.current = false;
-  }, []);
-
-  // ChannelListEditor saved after a recovery in either editor
-  const handleRecoveredSave = useCallback(async (droppedIds: string[] = []) => {
-    deselectFixtures(droppedIds);
-    try {
-      // Reset only with the fresh look, or old values would come back
-      await refetchLook();
-    } catch (error) {
-      console.error("Failed to reload look after save:", error);
-      return;
-    }
-    // As after a save in this editor
-    clearHistory();
-    resetLocalEditState();
-  }, [refetchLook, deselectFixtures, clearHistory, resetLocalEditState]);
-
-  const handleDismissSaveMessage = useCallback(() => setSaveMessage(null), []);
-
-  // The newest edits, for a save that has to wait before it can collect them
-  const saveInputs = useMemo(
-    () => ({
-      look,
-      serverLook: lookData?.look,
-      deletedFixtureIds,
-      localFixtureValues,
-      activeChannels,
-      removedFixtureIds,
-    }),
-    [
-      look,
-      lookData?.look,
-      deletedFixtureIds,
-      localFixtureValues,
-      activeChannels,
-      removedFixtureIds,
-    ],
-  );
-  const saveInputsRef = useRef(saveInputs);
+  // The newest edits, for a save that waits for the fixture check
+  const edits = { look, localFixtureValues, activeChannels, removedFixtureIds };
+  const latestEditsRef = useRef(edits);
   useEffect(() => {
-    saveInputsRef.current = saveInputs;
-  }, [saveInputs]);
+    latestEditsRef.current = edits;
+  });
 
-  // Save current changes to the look; true only if the save worked
+  // Save current changes to the look. True if the editor may close now: the
+  // save worked, and there is nothing to tell and nothing newer to save.
   const handleSaveLook = useCallback(async (): Promise<boolean> => {
-    if (!saveInputs.look) return false;
+    if (!look) return true;
+    if (saveStatus === "saving") return false;
 
+    const editsAtClick = latestEditsRef.current;
     setSaveMessage(null);
     setSaveStatus("saving");
     if (saveStatusTimeoutRef.current) {
       clearTimeout(saveStatusTimeoutRef.current);
     }
 
-    let staleFixturesRemoved = false;
+    let saved = false;
     try {
-      const projectId = saveInputs.look.project?.id;
-      const currentIds = await fetchProjectFixtureIds(client, projectId);
-      // Only now, so that edits made while waiting are saved too. If another
-      // look was opened meanwhile, its values must not go into this one.
-      const {
-        look,
-        serverLook,
-        deletedFixtureIds,
-        localFixtureValues,
-        activeChannels,
-        removedFixtureIds,
-      } =
-        saveInputsRef.current.look?.id === saveInputs.look.id
-          ? saveInputsRef.current
-          : saveInputs;
+      const currentIds = await fetchProjectFixtureIds(client, look.project?.id);
+      // Collect the edits only now, so that newer ones are saved too, unless
+      // another look was opened meanwhile
+      const sent =
+        latestEditsRef.current.look?.id === look.id
+          ? latestEditsRef.current
+          : editsAtClick;
+      const { localFixtureValues, activeChannels, removedFixtureIds } = sent;
 
       // Build updated fixture values from current local state
       const fixtureValuesMap = new Map<string, FixtureChannelValues>();
 
       // Build set of existing fixture IDs for quick lookup
-      const existingFixtureIds = new Set<string>(
-        look.fixtureValues.map((fv: FixtureValue) => fv.fixture.id),
+      const existingFixtureIds = new Set(
+        sent.look.fixtureValues.map((fv: FixtureValue) => fv.fixture.id),
       );
 
       // First, process existing fixtures from the look (excluding removed ones)
-      look.fixtureValues.forEach((fv: FixtureValue) => {
+      sent.look.fixtureValues.forEach((fv: FixtureValue) => {
         // Skip fixtures that have been removed
         if (removedFixtureIds.has(fv.fixture.id)) return;
 
@@ -1177,73 +1027,47 @@ export default function LookEditorLayout({
         }
       }
 
-      findRestoredValues(
-        serverLook,
-        deletedFixtureIds,
-        currentIds,
-        new Set(fixtureValuesMap.keys()),
-      ).forEach((value) => fixtureValuesMap.set(value.fixtureId, value));
+      const { fixtureValues: updatedFixtureValues, droppedIds } =
+        leaveOutDeletedFixtures(
+          Array.from(fixtureValuesMap.values()),
+          currentIds,
+          removedFixtureIds,
+        );
 
-      // Leave out fixtures that were deleted elsewhere: the server rejects the
-      // whole save if even one is unknown
-      const { kept: updatedFixtureValues, droppedIds } = splitByCurrentFixtures(
-        Array.from(fixtureValuesMap.values()),
-        currentIds,
-      );
-
-      try {
-        await updateLook({
-          variables: {
-            id: lookId,
-            input: {
-              fixtureValues: updatedFixtureValues,
-            },
+      await updateLook({
+        variables: {
+          id: lookId,
+          input: {
+            fixtureValues: updatedFixtureValues,
           },
-        });
-      } catch (error) {
-        // A fixture may have been deleted between the check and the save
-        if (isMissingFixtureError(error)) {
-          handleBeforeRecoveryRefetch();
-          const editedIds = findEditedFixtureIds(
-            updatedFixtureValues,
-            look.fixtureValues,
-          );
-          const deletedIds = await findFixturesDeletedElsewhere(client, {
-            lookId,
-            projectId,
-            submittedIds: updatedFixtureValues.map((value) => value.fixtureId),
-            previousLookIds: existingFixtureIds,
-            editedIds,
-          });
-          // The fixtures left out before the save are gone too, but they can't
-          // be the reason why the server rejected it
-          staleFixturesRemoved = deletedIds.length > 0;
-          if (staleFixturesRemoved || droppedIds.length > 0) {
-            pruneDeletedFixtures([...droppedIds, ...deletedIds]);
-          }
-          handleEditsKept(
-            findKeptFixtureIds(
-              updatedFixtureValues,
-              look.fixtureValues,
-              editedIds,
-              deletedIds,
-            ),
-          );
-        }
-        throw error;
+        },
+      });
+
+      saved = true;
+      // From now on, "unsaved" compares the switches with the saved ones
+      setInitialActiveChannels(activeChannels);
+      if (droppedIds.length > 0) {
+        setSaveMessage({ kind: "notice", text: DELETED_FIXTURES_NOTICE });
       }
 
       // Refetch look data to update serverDenseValues with saved values
       await refetchLook();
 
-      // Clear undo history after save
-      clearHistory();
+      // Loading an empty look replaces an empty map, so that is not an edit
+      const latestValues = latestEditsRef.current.localFixtureValues;
+      const hasNewerEdits =
+        latestValues !== localFixtureValues &&
+        latestValues.size + localFixtureValues.size > 0;
+      if (!hasNewerEdits) {
+        // Clear undo history after save
+        clearHistory();
 
-      resetLocalEditState();
-
-      if (droppedIds.length > 0) {
-        deselectFixtures(droppedIds);
-        setSaveMessage({ kind: "notice", text: STALE_FIXTURES_NOTICE });
+        // Reset local state - initialization effect will repopulate from fresh server data
+        setLocalFixtureValues(new Map());
+        setRemovedFixtureIds(new Set());
+        // Reset initial active channels so next change tracking starts fresh
+        setInitialActiveChannels(new Map());
+        initialActiveChannelsSet.current = false;
       }
 
       // Show saved indicator
@@ -1251,6 +1075,8 @@ export default function LookEditorLayout({
       saveStatusTimeoutRef.current = setTimeout(() => {
         setSaveStatus("idle");
       }, 2000);
+
+      if (hasNewerEdits || droppedIds.length > 0) return false;
 
       // Auto-navigate back to Player Mode if that's where we came from
       if (fromPlayer && cueListId) {
@@ -1264,9 +1090,7 @@ export default function LookEditorLayout({
       console.error("Failed to save look:", error);
       setSaveMessage({
         kind: "error",
-        text: staleFixturesRemoved
-          ? STALE_FIXTURES_ERROR
-          : getSaveErrorMessage(error),
+        text: saved ? RELOAD_FAILED_ERROR : getSaveErrorMessage(error),
       });
       setSaveStatus("error");
       saveStatusTimeoutRef.current = setTimeout(() => {
@@ -1275,17 +1099,13 @@ export default function LookEditorLayout({
       return false;
     }
   }, [
-    saveInputs,
+    look,
     lookId,
     client,
+    saveStatus,
     updateLook,
     clearHistory,
     refetchLook,
-    handleBeforeRecoveryRefetch,
-    handleEditsKept,
-    pruneDeletedFixtures,
-    deselectFixtures,
-    resetLocalEditState,
     fromPlayer,
     cueListId,
     returnCueNumber,
@@ -1376,15 +1196,10 @@ export default function LookEditorLayout({
 
   // Discard local changes and reset to server state
   const handleDiscardChanges = useCallback(() => {
-    if (preserveActiveChannelsRef.current) {
-      // After a recovery the old initial state would keep the look dirty forever
-      resetLocalEditState();
-    } else {
-      setLocalFixtureValues(new Map());
-    }
+    setLocalFixtureValues(new Map());
     setSaveMessage(null);
     clearHistory();
-  }, [clearHistory, resetLocalEditState]);
+  }, [clearHistory]);
 
   // Handle copy fixture values (Cmd/Ctrl+C)
   const handleCopyFixtureValues = useCallback(() => {
@@ -1419,7 +1234,8 @@ export default function LookEditorLayout({
     if (
       mode !== "layout" ||
       selectedFixtureIds.size === 0 ||
-      !copiedChannelValues
+      !copiedChannelValues ||
+      saveStatus === "saving" // like handleToggleChannelActive
     )
       return;
 
@@ -1479,6 +1295,7 @@ export default function LookEditorLayout({
     }
   }, [
     mode,
+    saveStatus,
     selectedFixtureIds,
     copiedChannelValues,
     copiedActiveChannels,
@@ -1561,16 +1378,12 @@ export default function LookEditorLayout({
 
   // Handle modal save action
   const handleModalSave = useCallback(async () => {
-    const saved = await handleSaveLook();
+    const canLeave = await handleSaveLook();
     setShowUnsavedModal(false);
-    if (!saved) {
-      // Stay in the editor: the edits and the error message must not get lost
-      setPendingAction(null);
-      return;
-    }
-    if (pendingAction === "close") {
+    // Otherwise stay, so that the edits and the message are not lost
+    if (canLeave && pendingAction === "close") {
       onClose();
-    } else if (pendingAction === "switch") {
+    } else if (canLeave && pendingAction === "switch") {
       onToggleMode();
     }
     setPendingAction(null);
@@ -2172,11 +1985,11 @@ export default function LookEditorLayout({
         </div>
       </div>
 
-      {/* Save result; in channels mode ChannelListEditor shows it */}
-      {mode === "layout" && saveMessage && (
+      {/* Result of this editor's last save (on phones it is above the bottom bar) */}
+      {saveMessage && (
         <LookSaveMessage
           message={saveMessage}
-          onDismiss={handleDismissSaveMessage}
+          onDismiss={() => setSaveMessage(null)}
           className="flex-none hidden md:flex"
           testId="look-save-message"
         />
@@ -2223,15 +2036,6 @@ export default function LookEditorLayout({
               onDeleteFixtureValues: handleDeleteFixtureValues,
               onSave: handleSaveLook,
               saveStatus,
-              deletedFixtureIds,
-              keptEditedFixtureIds,
-              onEditsKept: handleEditsKept,
-              onFixturesDeleted: pruneDeletedFixtures,
-              onBeforeRecoveryRefetch: handleBeforeRecoveryRefetch,
-              isRecoveryPending,
-              onRecoveredSave: handleRecoveredSave,
-              saveMessage,
-              onSaveMessageChange: setSaveMessage,
             }}
             onDirtyChange={(_dirty) => {
               // ChannelListEditor can report additional dirty state (name/description changes)
@@ -2313,7 +2117,7 @@ export default function LookEditorLayout({
         onRedo={handleRedo}
         onTogglePreview={handleTogglePreview}
         saveMessage={saveMessage}
-        onDismissSaveMessage={handleDismissSaveMessage}
+        onDismissSaveMessage={() => setSaveMessage(null)}
       />
 
       {/* Unsaved changes modal */}
