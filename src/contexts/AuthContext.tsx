@@ -27,13 +27,17 @@ import type {
   UserGroup,
 } from '@/types/auth';
 import { UserRole } from '@/types';
+import {
+  ACCESS_TOKEN_KEY,
+  clearTokens,
+  getRefreshToken,
+  setSessionCookie,
+  storeTokens,
+} from '@/lib/auth-storage';
 import { getOrCreateDeviceId } from '@/lib/device';
 
-// Storage keys
-const ACCESS_TOKEN_KEY = 'token';
-const REFRESH_TOKEN_KEY = 'refreshToken';
+// Cookie names
 const AUTH_ENABLED_COOKIE = 'lacylights_auth_enabled';
-const AUTH_TOKEN_COOKIE = 'lacylights_token';
 const DEVICE_AUTH_COOKIE = 'lacylights_device_auth';
 
 /**
@@ -69,77 +73,6 @@ function clearAuthEnabledCookie(): void {
     }
   } catch {
     // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Sets a session indicator cookie so middleware can detect authenticated state.
- * This is NOT the actual JWT - just a flag that a session exists.
- * The actual token is stored in localStorage for API requests.
- */
-function setSessionCookie(): void {
-  try {
-    if (typeof document !== 'undefined') {
-      // Set a session cookie (expires when browser closes or after 7 days)
-      const expires = new Date();
-      expires.setDate(expires.getDate() + 7);
-      document.cookie = `${AUTH_TOKEN_COOKIE}=1; path=/; SameSite=Lax; expires=${expires.toUTCString()}`;
-    }
-  } catch {
-    // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Clears the session indicator cookie.
- */
-function clearSessionCookie(): void {
-  try {
-    if (typeof document !== 'undefined') {
-      document.cookie = `${AUTH_TOKEN_COOKIE}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
-    }
-  } catch {
-    // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Stores tokens in localStorage and sets a session cookie for middleware.
- * In future, these could be migrated to HTTP-only cookies set by the server.
- */
-function storeTokens(accessToken: string, refreshToken: string): void {
-  try {
-    localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
-    localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-    // Set session cookie so middleware knows we're authenticated
-    setSessionCookie();
-  } catch {
-    // localStorage may not be available (SSR, privacy mode, etc.)
-  }
-}
-
-/**
- * Clears tokens from localStorage and the session cookie.
- */
-function clearTokens(): void {
-  try {
-    localStorage.removeItem(ACCESS_TOKEN_KEY);
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
-    // Clear session cookie
-    clearSessionCookie();
-  } catch {
-    // localStorage may not be available
-  }
-}
-
-/**
- * Gets the refresh token from localStorage.
- */
-function getRefreshToken(): string | null {
-  try {
-    return localStorage.getItem(REFRESH_TOKEN_KEY);
-  } catch {
-    return null;
   }
 }
 
