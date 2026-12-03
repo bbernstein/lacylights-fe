@@ -39,7 +39,7 @@
     "@dnd-kit/utilities": "^3.2.2",
     "@heroicons/react": "^2.2.0",
     "fflate": "^0.8.3",
-    "graphql": "^16.9.0",
+    "graphql": "^16.15.0",
     "graphql-ws": "^6.4.3",
     "next": "15.5.29",
     "react": "^18.3.1",
