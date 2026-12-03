@@ -82,6 +82,7 @@ export default function StandaloneLoginRenewal() {
     } catch {
       // Ignore errors - the data is removed first
     }
+    if (lastChange.current !== thisChange) return;
     const loginUrl = loginUrlForCurrentPage();
     if (loginUrl) router.push(loginUrl);
   };

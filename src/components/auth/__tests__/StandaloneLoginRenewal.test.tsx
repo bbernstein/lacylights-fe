@@ -279,6 +279,36 @@ describe('StandaloneLoginRenewal', () => {
     });
   });
 
+  describe('while the old data is being removed', () => {
+    let finish: () => void;
+    beforeEach(() => {
+      clearStore.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    });
+
+    it('stays when someone signs in elsewhere', async () => {
+      await renderPage([deviceMock(false)]);
+      await endLogin();
+      localStorage.setItem('refreshToken', 'r9');
+      act(() => { storageEvent(null, 'r9'); });
+      finish();
+      await advance(0);
+
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('opens no login page once the page was left', async () => {
+      const { unmount } = await renderPage([deviceMock(false)]);
+      await endLogin();
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      unmount();
+      finish();
+      await advance(0);
+
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+  });
+
   it('removes the old data when the page is left before the device check is answered', async () => {
     const { unmount } = await renderPage([{ ...deviceMock(false), delay: 1000 }]);
     await endLogin();
