@@ -30,7 +30,6 @@ import type {
 import { UserRole } from '@/types';
 import { loginUrlForCurrentPage, useLoginRenewal } from '@/hooks/useLoginRenewal';
 import { renewLogin, setServerAuthOff } from '@/lib/auth-renewal';
-import type { RenewalOutcome } from '@/lib/auth-renewal';
 import {
   ACCESS_TOKEN_KEY,
   clearTokens,
@@ -191,6 +190,9 @@ export function AuthProvider({ children }: AuthProviderProps) {
   /** Whether page load got no answer to whether auth is enabled. */
   const authCheckFailed = useRef(false);
 
+  /** Whether any renewal, also one started elsewhere, ended the login during page load. */
+  const endedDuringLoad = useRef(false);
+
   // GraphQL queries and mutations
   const [checkAuthEnabled] = useLazyQuery(GET_AUTH_ENABLED, {
     fetchPolicy: 'network-only',
@@ -291,14 +293,13 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
         // If auth is enabled and we have a token, try to get current user
         let signedInUser: AuthUser | null = null;
-        let outcome: RenewalOutcome = 'none';
         const token = localStorage.getItem(ACCESS_TOKEN_KEY);
         if (token) {
           signedInUser = await loadUser();
           if (!signedInUser && getRefreshToken()) {
             // The token may have expired. Only renewLogin decides whether the
             // login is over, so network trouble does not sign the user out.
-            outcome = await renewLogin();
+            const outcome = await renewLogin();
             if (outcome === 'renewed') signedInUser = await loadUser();
           }
         }
@@ -310,7 +311,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
         } else {
           // If JWT auth didn't succeed, try device auth as fallback
           const deviceAuthSucceeded = await tryDeviceAuth();
-          if (!deviceAuthSucceeded && outcome === 'ended') goToLoginPage();
+          if (!deviceAuthSucceeded && endedDuringLoad.current) goToLoginPage();
         }
       } catch (error) {
         // If we can't check auth status, assume it's disabled
@@ -369,13 +370,18 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
   }, [loadUser, apolloClient]);
 
+  // During page load, only note that the login ended. Page load then acts on it.
+  const noteEndedDuringLoad = useCallback(() => {
+    endedDuringLoad.current = true;
+  }, []);
+
   // Not limited to isAuthEnabled: it is also false when the check at page load
   // failed, and then the timer is what brings the user back.
   useLoginRenewal({
-    listen: isInitialized,
+    listen: true,
     runTimer: isInitialized,
-    onEnded: handleLoginEnded,
-    onRenewed: handleLoginRenewed,
+    onEnded: isInitialized ? handleLoginEnded : noteEndedDuringLoad,
+    onRenewed: isInitialized ? handleLoginRenewed : undefined,
   });
 
   // After a failed check the token may still be fresh, so no renewal is due.

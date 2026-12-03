@@ -104,6 +104,10 @@ async function prepareRetry(operation: Operation): Promise<boolean> {
   return (await renewLogin()) === 'renewed';
 }
 
+/**
+ * Renews the login after a "not authenticated" answer and sends the request
+ * once more, if `isSafeToRetry()` allows it.
+ */
 export const authRenewalLink = new ApolloLink((operation, forward) => {
   if (!mayRenewFor(operation.query)) return forward(operation);
 

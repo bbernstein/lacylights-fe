@@ -8,7 +8,7 @@ import {
   RENEWAL_CHECK_MS,
   resetAuthRenewalForTests,
 } from '@/lib/auth-renewal';
-import { storeTokens } from '@/lib/auth-storage';
+import { clearTokens, storeTokens } from '@/lib/auth-storage';
 import { UserRole } from '@/types';
 import { AuthProvider, useAuth } from '../AuthContext';
 
@@ -126,6 +126,13 @@ const serverLink = new ApolloLink(
 
 const renewed = { data: { refreshToken: { accessToken: 'a2', refreshToken: 'r2' } } };
 const refused = (message: string) => ({ data: null, errors: [{ message }] });
+
+/** `me` is answered just after a renewal started elsewhere ended the login. */
+const endedElsewhere = () => {
+  clearTokens();
+  window.dispatchEvent(new CustomEvent(LOGIN_ENDED_EVENT));
+  return null;
+};
 
 const tokens = () => [localStorage.getItem('token'), localStorage.getItem('refreshToken')];
 const shown = () => screen.getByTestId('user').textContent;
@@ -249,6 +256,38 @@ describe('AuthContext login renewal', () => {
 
       expect(tokens()).toEqual([null, null]);
       expect(shown()).toBe('device@example.com');
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('shows the login page when another renewal ended the session on page load', async () => {
+      me.mockImplementationOnce(endedElsewhere);
+      await renderApp();
+
+      expect(refreshFetch).not.toHaveBeenCalled();
+      expect(shown()).toBe('nobody');
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+    });
+
+    it('falls back to an approved device when another renewal ended the session', async () => {
+      me.mockImplementationOnce(endedElsewhere);
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+
+      expect(shown()).toBe('device@example.com');
+      expect(mockPush).not.toHaveBeenCalled();
+      // Page load does this once. The handler for later ends did not run too.
+      expect(deviceStatus).toHaveBeenCalledTimes(1);
+      expect(resetStore).not.toHaveBeenCalled();
+    });
+
+    it('does not show the login page when someone logged out during page load', async () => {
+      me.mockImplementationOnce(() => {
+        clearTokens();
+        return null;
+      });
+      await renderApp();
+
+      expect(shown()).toBe('nobody');
       expect(mockPush).not.toHaveBeenCalled();
     });
 
@@ -407,7 +446,7 @@ describe('AuthContext login renewal', () => {
       await dispatch(LOGIN_ENDED_EVENT);
 
       expect(shown()).toBe('device@example.com');
-      expect(screen.getByTestId('device')).toHaveTextContent('device');
+      expect(screen.getByTestId('device')).toHaveTextContent(/^device$/);
       expect(resetStore).toHaveBeenCalledTimes(1);
       expect(mockPush).not.toHaveBeenCalled();
     });

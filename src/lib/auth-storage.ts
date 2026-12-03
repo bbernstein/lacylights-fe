@@ -3,7 +3,9 @@
  * cookie that tells the middleware a session exists.
  */
 
+/** The localStorage key of the access token. */
 export const ACCESS_TOKEN_KEY = 'token';
+/** The localStorage key of the refresh token. */
 export const REFRESH_TOKEN_KEY = 'refreshToken';
 /** When the tokens arrived, by this browser's clock (milliseconds as text). */
 export const TOKEN_RECEIVED_AT_KEY = 'tokenReceivedAt';

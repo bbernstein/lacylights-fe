@@ -29,6 +29,7 @@ export const LOGIN_RENEWED_EVENT = 'login-renewed';
 /** Window event: this page cleared a login that the server no longer accepts. */
 export const LOGIN_ENDED_EVENT = 'login-ended';
 
+/** How long one `renewLogin()` call may take before it gives up. */
 export const RENEWAL_TIMEOUT_MS = 10_000;
 /** How often the timer checks whether a renewal is due. */
 export const RENEWAL_CHECK_MS = 15_000;
