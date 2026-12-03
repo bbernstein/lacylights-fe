@@ -32,16 +32,17 @@ import { loginUrlForCurrentPage, useLoginRenewal } from '@/hooks/useLoginRenewal
 import { renewLogin, setServerAuthOff } from '@/lib/auth-renewal';
 import {
   ACCESS_TOKEN_KEY,
+  clearDeviceAuthCookie,
   clearTokens,
   getRefreshToken,
+  setDeviceAuthCookie,
   setSessionCookie,
   storeTokens,
 } from '@/lib/auth-storage';
 import { getOrCreateDeviceId } from '@/lib/device';
 
-// Cookie names
+// Cookie name
 const AUTH_ENABLED_COOKIE = 'lacylights_auth_enabled';
-const DEVICE_AUTH_COOKIE = 'lacylights_device_auth';
 
 /**
  * Authentication context for managing user sessions.
@@ -73,32 +74,6 @@ function clearAuthEnabledCookie(): void {
     if (typeof document !== 'undefined') {
       // Clear by setting expiration in the past
       document.cookie = `${AUTH_ENABLED_COOKIE}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
-    }
-  } catch {
-    // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Sets a cookie to indicate device-level authentication for middleware.
- */
-function setDeviceAuthCookie(): void {
-  try {
-    if (typeof document !== 'undefined') {
-      document.cookie = `${DEVICE_AUTH_COOKIE}=1; path=/; SameSite=Lax`;
-    }
-  } catch {
-    // Cookie operations may fail in some environments
-  }
-}
-
-/**
- * Clears the device auth cookie.
- */
-function clearDeviceAuthCookie(): void {
-  try {
-    if (typeof document !== 'undefined') {
-      document.cookie = `${DEVICE_AUTH_COOKIE}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
     }
   } catch {
     // Cookie operations may fail in some environments
@@ -190,8 +165,17 @@ export function AuthProvider({ children }: AuthProviderProps) {
   /** Whether page load got no answer to whether auth is enabled. */
   const authCheckFailed = useRef(false);
 
-  /** Whether any renewal, also one started elsewhere, ended the login during page load. */
+  /** Whether the login ended during page load, here or in another tab. */
   const endedDuringLoad = useRef(false);
+
+  /** Whether new tokens were stored during page load, here or in another tab. */
+  const renewedDuringLoad = useRef(false);
+
+  /** Counts changes of the login after page load. Only the latest one may act. */
+  const lastLoginChange = useRef(0);
+
+  /** Whether the cache may still hold data of a user whose login ended. */
+  const hasOldData = useRef(false);
 
   // GraphQL queries and mutations
   const [checkAuthEnabled] = useLazyQuery(GET_AUTH_ENABLED, {
@@ -210,9 +194,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
   /**
    * Attempt device-based authentication fallback.
    * Queries the backend to check if this device is authorized and has a default user.
-   * Returns true if device auth succeeded.
+   * Returns true if device auth succeeded. An answer is ignored if `isCurrent`
+   * says that it came too late.
    */
-  const tryDeviceAuth = useCallback(async (): Promise<boolean> => {
+  const tryDeviceAuth = useCallback(async (isCurrent: () => boolean = () => true): Promise<boolean> => {
     try {
       const fingerprint = getOrCreateDeviceId();
       if (!fingerprint) return false;
@@ -222,6 +207,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
         variables: { fingerprint },
         fetchPolicy: 'network-only',
       });
+
+      if (!isCurrent()) return false;
 
       const deviceAuth = data?.checkDeviceAuthorization as DeviceAuthStatus | undefined;
       if (deviceAuth?.isAuthorized && deviceAuth.defaultUser) {
@@ -266,6 +253,25 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, []);
 
   /**
+   * Removes the cached data of the user whose login ended.
+   */
+  const removeOldData = useCallback(async () => {
+    try {
+      await apolloClient.clearStore();
+    } catch {
+      // Ignore errors - the data is removed first
+    }
+  }, [apolloClient]);
+
+  /**
+   * Notes that the server has auth on, even if the check at page load failed.
+   */
+  const noteAuthOn = useCallback(() => {
+    setIsAuthEnabled(true);
+    setAuthEnabledCookie(true);
+  }, []);
+
+  /**
    * Initialize auth state on mount.
    * Checks if auth is enabled and loads current user if token exists.
    * Falls back to device auth if JWT auth fails.
@@ -304,14 +310,18 @@ export function AuthProvider({ children }: AuthProviderProps) {
           }
         }
 
-        if (signedInUser) {
+        if (signedInUser && !endedDuringLoad.current) {
           setUser(signedInUser);
           // Ensure session cookie is set (may have expired between sessions)
           setSessionCookie();
         } else {
           // If JWT auth didn't succeed, try device auth as fallback
           const deviceAuthSucceeded = await tryDeviceAuth();
-          if (!deviceAuthSucceeded && endedDuringLoad.current) goToLoginPage();
+          if (endedDuringLoad.current) {
+            await removeOldData();
+            // If someone signed in meanwhile, their user is loaded after page load
+            if (!deviceAuthSucceeded && !getRefreshToken()) goToLoginPage();
+          }
         }
       } catch (error) {
         // If we can't check auth status, assume it's disabled
@@ -326,15 +336,28 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
 
     initialize();
-  }, [checkAuthEnabled, loadUser, tryDeviceAuth, goToLoginPage]);
+  }, [checkAuthEnabled, loadUser, tryDeviceAuth, removeOldData, goToLoginPage]);
 
   /**
-   * The server no longer accepts the login: use the device login if there is
-   * one, else show the login page.
+   * The login is over: use the device login if there is one, else show the
+   * login page. A new login that arrives meanwhile wins.
    */
   const handleLoginEnded = useCallback(async () => {
+    const thisChange = ++lastLoginChange.current;
+    const isLatest = () => lastLoginChange.current === thisChange;
+
+    // At once: new tokens may arrive before the next render
+    hasSignedInUser.current = false;
+    hasOldData.current = true;
     setUser(null);
-    if (!(await tryDeviceAuth())) {
+    noteAuthOn();
+
+    const deviceAuthSucceeded = await tryDeviceAuth(isLatest);
+    if (!isLatest()) return;
+
+    hasOldData.current = false;
+    if (!deviceAuthSucceeded) {
+      await removeOldData();
       goToLoginPage();
       return;
     }
@@ -344,35 +367,44 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } catch {
       // Ignore errors - each component shows its own
     }
-  }, [tryDeviceAuth, goToLoginPage, apolloClient]);
+  }, [tryDeviceAuth, removeOldData, noteAuthOn, goToLoginPage, apolloClient]);
 
   /**
-   * The login was renewed. If the page has no signed-in user, for example
-   * because the network was down while it loaded, load the user now.
+   * The login was renewed. If the page has no signed-in user, load the user
+   * now. Examples: the network was down while the page loaded, or someone
+   * signed in on another tab.
    */
   const handleLoginRenewed = useCallback(async () => {
     if (hasSignedInUser.current) return;
 
+    const thisChange = ++lastLoginChange.current;
     const renewedUser = await loadUser();
-    if (!renewedUser) return;
+    if (lastLoginChange.current !== thisChange) return;
 
-    setUser(renewedUser);
-    // A renewal proves that auth is on, even if the check at page load failed
-    setIsAuthEnabled(true);
-    setAuthEnabledCookie(true);
-    setIsDeviceAuth(false);
-    setDeviceName(null);
-    clearDeviceAuthCookie();
+    if (renewedUser) {
+      setUser(renewedUser);
+      noteAuthOn();
+      setIsDeviceAuth(false);
+      setDeviceName(null);
+      clearDeviceAuthCookie();
+    }
+
+    const removeFirst = hasOldData.current;
+    if (!renewedUser && !removeFirst) return;
+    hasOldData.current = false;
     try {
-      await apolloClient.reFetchObservableQueries();
+      await (removeFirst ? apolloClient.resetStore() : apolloClient.reFetchObservableQueries());
     } catch {
       // Ignore errors - each component shows its own
     }
-  }, [loadUser, apolloClient]);
+  }, [loadUser, noteAuthOn, apolloClient]);
 
-  // During page load, only note that the login ended. Page load then acts on it.
+  // During page load, only note what happened. Page load then acts on it.
   const noteEndedDuringLoad = useCallback(() => {
     endedDuringLoad.current = true;
+  }, []);
+  const noteRenewedDuringLoad = useCallback(() => {
+    renewedDuringLoad.current = true;
   }, []);
 
   // Not limited to isAuthEnabled: it is also false when the check at page load
@@ -381,7 +413,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     listen: true,
     runTimer: isInitialized,
     onEnded: isInitialized ? handleLoginEnded : noteEndedDuringLoad,
-    onRenewed: isInitialized ? handleLoginRenewed : undefined,
+    onRenewed: isInitialized ? handleLoginRenewed : noteRenewedDuringLoad,
   });
 
   // After a failed check the token may still be fresh, so no renewal is due.
@@ -389,6 +421,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
   useEffect(() => {
     if (isInitialized && authCheckFailed.current) void renewLogin();
   }, [isInitialized]);
+
+  // Loads the user if page load ended without one, although there are new tokens.
+  useEffect(() => {
+    if (isInitialized && renewedDuringLoad.current) void handleLoginRenewed();
+  }, [isInitialized, handleLoginRenewed]);
 
   /**
    * Login with email and password.

@@ -1,6 +1,6 @@
 /**
- * Where the browser keeps the login: two tokens, the time they arrived, and a
- * cookie that tells the middleware a session exists.
+ * Where the browser keeps the login: two tokens, the time they arrived, and
+ * cookies that tell the middleware a session or an approved device exists.
  */
 
 /** The localStorage key of the access token. */
@@ -10,6 +10,7 @@ export const REFRESH_TOKEN_KEY = 'refreshToken';
 /** When the tokens arrived, by this browser's clock (milliseconds as text). */
 export const TOKEN_RECEIVED_AT_KEY = 'tokenReceivedAt';
 const AUTH_TOKEN_COOKIE = 'lacylights_token';
+const DEVICE_AUTH_COOKIE = 'lacylights_device_auth';
 
 /**
  * Sets a session indicator cookie so middleware can detect authenticated state.
@@ -36,6 +37,32 @@ function clearSessionCookie(): void {
   try {
     if (typeof document !== 'undefined') {
       document.cookie = `${AUTH_TOKEN_COOKIE}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+    }
+  } catch {
+    // Cookie operations may fail in some environments
+  }
+}
+
+/**
+ * Sets a cookie to indicate device-level authentication for middleware.
+ */
+export function setDeviceAuthCookie(): void {
+  try {
+    if (typeof document !== 'undefined') {
+      document.cookie = `${DEVICE_AUTH_COOKIE}=1; path=/; SameSite=Lax`;
+    }
+  } catch {
+    // Cookie operations may fail in some environments
+  }
+}
+
+/**
+ * Clears the device auth cookie.
+ */
+export function clearDeviceAuthCookie(): void {
+  try {
+    if (typeof document !== 'undefined') {
+      document.cookie = `${DEVICE_AUTH_COOKIE}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
     }
   } catch {
     // Cookie operations may fail in some environments

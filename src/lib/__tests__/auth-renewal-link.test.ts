@@ -392,6 +392,20 @@ describe('authRenewalLink', () => {
     });
   });
 
+  it('remembers the refused token, not one stored while the retry was running', async () => {
+    server.mockImplementation((call) => {
+      // The timer stores a3 while the retry, sent with a2, is running.
+      if (call === 2) localStorage.setItem('token', 'a3');
+      return refused(['userGroup']);
+    });
+    await send(QUERY);
+    expect(sentHeaders).toEqual(['Bearer a1', 'Bearer a2']);
+
+    // a3 was never tried, so a refusal of it renews.
+    await send(QUERY);
+    expect(mockRenewLogin).toHaveBeenCalledTimes(2);
+  });
+
   describe('unsubscribing', () => {
     it('does not send the request after unsubscribe', async () => {
       const renewal = deferred<RenewalOutcome>();

@@ -112,15 +112,31 @@ const answers: Record<string, () => Record<string, unknown>> = {
   CheckDeviceAuthorization: () => ({ checkDeviceAuthorization: deviceStatus() }),
 };
 
+/** Answers that wait until the test lets them go, by request name. */
+let held: Record<string, Promise<void>> = {};
+function hold(name: string): () => void {
+  let release!: () => void;
+  held[name] = new Promise((resolve) => { release = resolve; });
+  return () => {
+    delete held[name];
+    release();
+  };
+}
+
 const serverLink = new ApolloLink(
   (operation) =>
     new Observable<FetchResult>((observer) => {
-      try {
-        observer.next({ data: answers[operation.operationName]() });
-        observer.complete();
-      } catch (error) {
-        observer.error(error);
-      }
+      const answer = () => {
+        try {
+          observer.next({ data: answers[operation.operationName]() });
+          observer.complete();
+        } catch (error) {
+          observer.error(error);
+        }
+      };
+      const wait = held[operation.operationName];
+      if (wait) void wait.then(answer);
+      else answer();
     })
 );
 
@@ -133,6 +149,21 @@ const endedElsewhere = () => {
   window.dispatchEvent(new CustomEvent(LOGIN_ENDED_EVENT));
   return null;
 };
+
+/** What the browser sends to this tab after another tab changed the login. */
+const storageEvent = (oldValue: string | null, newValue: string | null) =>
+  window.dispatchEvent(
+    new StorageEvent('storage', { key: 'refreshToken', oldValue, newValue, storageArea: localStorage })
+  );
+const signOutElsewhere = () => {
+  clearTokens();
+  storageEvent('r1', null);
+};
+const signInElsewhere = () => {
+  storeTokens(FRESH_TOKEN, 'r9');
+  storageEvent(null, 'r9');
+};
+const newUser = { ...user, id: 'user-2', email: 'new@example.com' };
 
 const tokens = () => [localStorage.getItem('token'), localStorage.getItem('refreshToken')];
 const shown = () => screen.getByTestId('user').textContent;
@@ -174,10 +205,12 @@ describe('AuthContext login renewal', () => {
   const originalFetch = global.fetch;
   let resetStore: jest.SpyInstance;
   let reFetchQueries: jest.SpyInstance;
+  let clearStore: jest.SpyInstance;
 
   beforeEach(() => {
     jest.useFakeTimers({ now: NOW });
     localStorage.clear();
+    held = {};
     resetAuthRenewalForTests();
     for (const name of ['lacylights_auth_enabled', 'lacylights_device_auth', 'lacylights_token']) {
       document.cookie = `${name}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
@@ -195,6 +228,7 @@ describe('AuthContext login renewal', () => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     resetStore = jest.spyOn(ApolloClient.prototype, 'resetStore');
     reFetchQueries = jest.spyOn(ApolloClient.prototype, 'reFetchObservableQueries');
+    clearStore = jest.spyOn(ApolloClient.prototype, 'clearStore');
     storeTokens(FRESH_TOKEN, 'r1');
   });
 
@@ -449,6 +483,298 @@ describe('AuthContext login renewal', () => {
       expect(screen.getByTestId('device')).toHaveTextContent(/^device$/);
       expect(resetStore).toHaveBeenCalledTimes(1);
       expect(mockPush).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the old data when the session ends', () => {
+    it('is removed before the login page is shown', async () => {
+      await renderApp();
+      clearStore.mockRejectedValue(new Error('offline')); // ignored
+      await dispatch(LOGIN_ENDED_EVENT);
+
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+      expect(clearStore.mock.invocationCallOrder[0]).toBeLessThan(
+        mockPush.mock.invocationCallOrder[0]
+      );
+    });
+
+    it('is removed on the login page too', async () => {
+      window.history.pushState({}, '', '/login');
+      await renderApp();
+      await dispatch(LOGIN_ENDED_EVENT);
+
+      expect(clearStore).toHaveBeenCalledTimes(1);
+    });
+
+    it('is removed during page load before the login page is shown', async () => {
+      me.mockImplementationOnce(endedElsewhere);
+      await renderApp();
+
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      expect(clearStore.mock.invocationCallOrder[0]).toBeLessThan(
+        mockPush.mock.invocationCallOrder[0]
+      );
+    });
+
+    it('is removed during page load when a device takes over', async () => {
+      me.mockImplementationOnce(endedElsewhere);
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      expect(shown()).toBe('device@example.com');
+    });
+
+    it('is kept during page load when nothing ended', async () => {
+      me.mockReturnValue(null);
+      refreshFetch.mockImplementation(offline);
+      await renderApp();
+
+      expect(clearStore).not.toHaveBeenCalled();
+    });
+
+    it('shows that auth is on when a device takes over after a failed check', async () => {
+      authEnabled.mockImplementation(offline);
+      me.mockImplementation(offline);
+      refreshFetch.mockImplementation(offline);
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+      expect(screen.getByTestId('auth')).toHaveTextContent('disabled');
+
+      refreshFetch.mockReturnValue(refused('session has expired'));
+      await advance(RENEWAL_CHECK_MS);
+
+      expect(shown()).toBe('device@example.com');
+      expect(screen.getByTestId('auth')).toHaveTextContent('enabled');
+      expect(document.cookie).toContain('lacylights_auth_enabled=true');
+    });
+  });
+
+  describe('when another tab changes the login', () => {
+    it('shows the login page after a sign-out elsewhere', async () => {
+      await renderApp();
+      signOutElsewhere();
+      await advance(0);
+
+      expect(shown()).toBe('nobody');
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+    });
+
+    it('uses an approved device after a sign-out elsewhere', async () => {
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+      signOutElsewhere();
+      await advance(0);
+
+      expect(shown()).toBe('device@example.com');
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('loads the user after a sign-in elsewhere', async () => {
+      clearTokens();
+      await renderApp();
+      expect(shown()).toBe('nobody');
+
+      signInElsewhere();
+      await advance(0);
+
+      expect(shown()).toBe('user@example.com');
+      expect(reFetchQueries).toHaveBeenCalledTimes(1);
+      expect(resetStore).not.toHaveBeenCalled();
+    });
+
+    it('changes nothing for a normal renewal elsewhere', async () => {
+      await renderApp();
+      storeTokens(FRESH_TOKEN, 'r2');
+      storageEvent('r1', 'r2');
+      await advance(0);
+
+      expect(shown()).toBe('user@example.com');
+      expect(me).toHaveBeenCalledTimes(1);
+      expect(deviceStatus).not.toHaveBeenCalled();
+      expect(resetStore).not.toHaveBeenCalled();
+      expect(clearStore).not.toHaveBeenCalled();
+      expect(reFetchQueries).not.toHaveBeenCalled();
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('does nothing for a sign-out elsewhere when auth is off', async () => {
+      authEnabled.mockReturnValue(false);
+      await renderApp();
+      signOutElsewhere();
+      await advance(0);
+
+      expect(deviceStatus).not.toHaveBeenCalled();
+      expect(clearStore).not.toHaveBeenCalled();
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('stays on the login page after a sign-out elsewhere', async () => {
+      window.history.pushState({}, '', '/login');
+      clearTokens();
+      await renderApp();
+      deviceStatus.mockClear();
+      signOutElsewhere();
+      await advance(60 * MINUTE);
+
+      expect(mockPush).not.toHaveBeenCalled();
+      expect(authEnabled).toHaveBeenCalledTimes(1);
+      expect(deviceStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens the login page once for two ends at the same time', async () => {
+      await renderApp();
+      signOutElsewhere();
+      window.dispatchEvent(new CustomEvent(LOGIN_ENDED_EVENT));
+      await advance(0);
+
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+    });
+
+    it('opens the login page once for a sign-out elsewhere during page load', async () => {
+      // `me` still answers with the old user
+      const release = hold('GetMe');
+      await renderApp();
+      signOutElsewhere();
+      release();
+      await advance(60 * MINUTE);
+
+      expect(shown()).toBe('nobody');
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+      expect(authEnabled).toHaveBeenCalledTimes(1);
+    });
+
+    it('ends with the new user when all of it happens during page load', async () => {
+      const release = hold('GetMe');
+      await renderApp();
+      signOutElsewhere();
+      signInElsewhere();
+      release();
+      me.mockReturnValueOnce(user).mockReturnValue(newUser);
+      await advance(0);
+
+      expect(shown()).toBe('new@example.com');
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('loads the user after a sign-in elsewhere during page load', async () => {
+      clearTokens();
+      const release = hold('CheckDeviceAuthorization');
+      await renderApp();
+      signInElsewhere();
+      release();
+      await advance(0);
+
+      expect(shown()).toBe('user@example.com');
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('ends with the new user after a sign-out and sign-in elsewhere', async () => {
+      const release = hold('CheckDeviceAuthorization');
+      await renderApp();
+      me.mockReturnValue(newUser);
+      signOutElsewhere();
+      signInElsewhere(); // before the device check is answered
+      release();
+      await advance(0);
+
+      expect(shown()).toBe('new@example.com');
+      expect(resetStore).toHaveBeenCalledTimes(1); // the old user's data is gone
+      expect(clearStore).not.toHaveBeenCalled();
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('ends with the new user when the sign-out is heard after the sign-in', async () => {
+      await renderApp();
+      me.mockReturnValue(newUser);
+      storeTokens(FRESH_TOKEN, 'r9');
+      storageEvent('r1', null);
+      storageEvent(null, 'r9');
+      await advance(0);
+
+      expect(shown()).toBe('new@example.com');
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('keeps the new user when the device is approved late', async () => {
+      const release = hold('CheckDeviceAuthorization');
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+      me.mockReturnValue(newUser);
+      signOutElsewhere();
+      await advance(0);
+      signInElsewhere();
+      await advance(0);
+      expect(shown()).toBe('new@example.com');
+
+      release();
+      await advance(0);
+
+      expect(shown()).toBe('new@example.com');
+      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
+      expect(document.cookie).not.toContain('lacylights_device_auth');
+    });
+
+    it('ignores a device answer that arrives while the new user is loaded', async () => {
+      const releaseDevice = hold('CheckDeviceAuthorization');
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+      const releaseMe = hold('GetMe');
+      me.mockReturnValue(newUser);
+      signOutElsewhere();
+      signInElsewhere();
+      releaseDevice();
+      await advance(0);
+      expect(shown()).toBe('nobody');
+      expect(document.cookie).not.toContain('lacylights_device_auth');
+
+      releaseMe();
+      await advance(0);
+      expect(shown()).toBe('new@example.com');
+    });
+
+    it('removes the old data even when the new user cannot be loaded', async () => {
+      const release = hold('CheckDeviceAuthorization');
+      await renderApp();
+      me.mockImplementation(offline);
+      signOutElsewhere();
+      signInElsewhere();
+      release();
+      await advance(0);
+
+      expect(shown()).toBe('nobody');
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('does not show a user who signed out while the page loaded them', async () => {
+      clearTokens();
+      await renderApp();
+      const release = hold('GetMe');
+      signInElsewhere();
+      await advance(0);
+      signOutElsewhere();
+      release();
+      await advance(0);
+
+      expect(shown()).toBe('nobody');
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+    });
+
+    it('keeps page data at a later sign-in, once the old data is gone', async () => {
+      await renderApp();
+      signOutElsewhere();
+      await advance(0);
+      signInElsewhere();
+      await advance(0);
+
+      expect(shown()).toBe('user@example.com');
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      expect(resetStore).not.toHaveBeenCalled();
     });
   });
 

@@ -1,5 +1,6 @@
 import React from 'react';
 import { act, render } from '@testing-library/react';
+import { ApolloClient } from '@apollo/client';
 import { MockedProvider, MockedResponse } from '@apollo/client/testing';
 import { CHECK_DEVICE_AUTHORIZATION } from '@/graphql/auth';
 import { LOGIN_ENDED_EVENT, resetAuthRenewalForTests } from '@/lib/auth-renewal';
@@ -50,13 +51,20 @@ function deviceMock(isAuthorized: boolean): MockedResponse {
 }
 
 async function renderPage(mocks: MockedResponse[] = []) {
-  render(
+  const view = render(
     <MockedProvider mocks={mocks}>
       <StandaloneLoginRenewal />
     </MockedProvider>
   );
   await advance(0);
+  return view;
 }
+
+/** What the browser sends to this tab after another tab changed the login. */
+const storageEvent = (oldValue: string | null, newValue: string | null) =>
+  window.dispatchEvent(
+    new StorageEvent('storage', { key: 'refreshToken', oldValue, newValue, storageArea: localStorage })
+  );
 
 async function endLogin() {
   act(() => { window.dispatchEvent(new CustomEvent(LOGIN_ENDED_EVENT)); });
@@ -65,10 +73,15 @@ async function endLogin() {
 
 describe('StandaloneLoginRenewal', () => {
   const originalFetch = global.fetch;
+  let resetStore: jest.SpyInstance;
+  let clearStore: jest.SpyInstance;
 
   beforeEach(() => {
     jest.useFakeTimers();
     localStorage.clear();
+    document.cookie = 'lacylights_device_auth=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+    resetStore = jest.spyOn(ApolloClient.prototype, 'resetStore');
+    clearStore = jest.spyOn(ApolloClient.prototype, 'clearStore');
     resetAuthRenewalForTests();
     mockPush.mockReset();
     refreshFetch.mockReset();
@@ -82,6 +95,7 @@ describe('StandaloneLoginRenewal', () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
     global.fetch = originalFetch;
     window.history.pushState({}, '', '/');
@@ -133,6 +147,102 @@ describe('StandaloneLoginRenewal', () => {
     await endLogin();
 
     expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  describe('when the session ended', () => {
+    it('reloads the data for an approved device and remembers the device', async () => {
+      await renderPage([deviceMock(true)]);
+      await endLogin();
+
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(clearStore).not.toHaveBeenCalled();
+      expect(document.cookie).toContain('lacylights_device_auth=1');
+    });
+
+    it('removes the old data before the login page is shown', async () => {
+      clearStore.mockRejectedValue(new Error('broken')); // ignored
+      await renderPage([deviceMock(false)]);
+      await endLogin();
+
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+      expect(clearStore.mock.invocationCallOrder[0]).toBeLessThan(
+        mockPush.mock.invocationCallOrder[0]
+      );
+      expect(resetStore).not.toHaveBeenCalled();
+      expect(document.cookie).not.toContain('lacylights_device_auth');
+    });
+
+    it('opens the login page once for two ends at the same time', async () => {
+      await renderPage([deviceMock(false), deviceMock(false)]);
+      act(() => { storageEvent('r1', null); });
+      await endLogin();
+
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+    });
+
+    it('does nothing after the page is gone', async () => {
+      const { unmount } = await renderPage([{ ...deviceMock(false), delay: 1000 }]);
+      await endLogin();
+      unmount();
+      await advance(1000);
+
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('when another tab changes the login', () => {
+    it('shows the login page after a sign-out elsewhere', async () => {
+      await renderPage([deviceMock(false)]);
+      act(() => { storageEvent('r1', null); });
+      await advance(0);
+
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+    });
+
+    it('stays for an approved device after a sign-out elsewhere', async () => {
+      await renderPage([deviceMock(true)]);
+      act(() => { storageEvent('r1', null); });
+      await advance(0);
+
+      expect(mockPush).not.toHaveBeenCalled();
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(document.cookie).toContain('lacylights_device_auth=1');
+    });
+
+    it('changes nothing for a normal renewal elsewhere', async () => {
+      await renderPage();
+      localStorage.setItem('refreshToken', 'r2');
+      localStorage.setItem('token', 'a2');
+      localStorage.setItem('tokenReceivedAt', String(Date.now()));
+      act(() => { storageEvent('r1', 'r2'); });
+      await advance(0);
+
+      expect(resetStore).not.toHaveBeenCalled();
+      expect(clearStore).not.toHaveBeenCalled();
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('stays with the new login after a sign-out and sign-in elsewhere', async () => {
+      await renderPage([{ ...deviceMock(false), delay: 1000 }]);
+      act(() => { storageEvent('r1', null); });
+      await advance(0);
+      localStorage.setItem('token', 'a9');
+      localStorage.setItem('refreshToken', 'r9');
+      localStorage.setItem('tokenReceivedAt', String(Date.now()));
+      act(() => { storageEvent(null, 'r9'); });
+      await advance(2000);
+
+      expect(mockPush).not.toHaveBeenCalled();
+      expect(resetStore).toHaveBeenCalledTimes(1); // the old user's data is gone
+      expect(clearStore).not.toHaveBeenCalled();
+
+      // Later renewals are normal again
+      localStorage.setItem('refreshToken', 'r10');
+      act(() => { storageEvent('r9', 'r10'); });
+      await advance(0);
+      expect(resetStore).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('asks once when auth is off', async () => {

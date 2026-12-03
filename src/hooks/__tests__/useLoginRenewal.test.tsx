@@ -4,6 +4,7 @@ import {
   LOGIN_RENEWED_EVENT,
   RENEWAL_CHECK_MS,
   resetAuthRenewalForTests,
+  setServerAuthOff,
   startRenewalTimer,
 } from '@/lib/auth-renewal';
 import { loginUrlForCurrentPage, useLoginRenewal } from '../useLoginRenewal';
@@ -111,6 +112,87 @@ describe('useLoginRenewal', () => {
     expect(latest.onRenewed).toHaveBeenCalledTimes(1);
     expect(old.onEnded).not.toHaveBeenCalled();
     expect(old.onRenewed).not.toHaveBeenCalled();
+  });
+
+  describe('when another tab changes the login', () => {
+    const calls: string[] = [];
+    const onEnded = () => calls.push('ended');
+    const onRenewed = () => calls.push('renewed');
+
+    /** What the browser sends to this tab after another tab changed the storage. */
+    const storageEvent = (init: StorageEventInit) =>
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', { key: 'refreshToken', storageArea: localStorage, ...init })
+        );
+      });
+    const listen = () =>
+      renderHook(
+        (props: { listen: boolean }) =>
+          useLoginRenewal({ runTimer: false, onEnded, onRenewed, ...props }),
+        { initialProps: { listen: true } }
+      );
+
+    beforeEach(() => {
+      calls.length = 0;
+    });
+
+    it('reports a removed login as ended', () => {
+      listen();
+      storageEvent({ oldValue: 'r1', newValue: null });
+      expect(calls).toEqual(['ended']);
+    });
+
+    it('reports cleared storage as ended', () => {
+      listen();
+      storageEvent({ key: null });
+      expect(calls).toEqual(['ended']);
+    });
+
+    it('reports new tokens as renewed', () => {
+      listen();
+      localStorage.setItem('refreshToken', 'r2');
+      storageEvent({ oldValue: 'r1', newValue: 'r2' });
+      expect(calls).toEqual(['renewed']);
+    });
+
+    it('reports both when a new login replaced the removed one', () => {
+      listen();
+      localStorage.setItem('refreshToken', 'r2');
+      storageEvent({ oldValue: 'r1', newValue: null });
+      expect(calls).toEqual(['ended', 'renewed']);
+    });
+
+    it('ignores new tokens that are already gone again', () => {
+      listen();
+      storageEvent({ oldValue: 'r1', newValue: 'r2' });
+      expect(calls).toEqual([]);
+    });
+
+    it('ignores other keys and other storage', () => {
+      listen();
+      storageEvent({ key: 'token', newValue: null });
+      storageEvent({ key: 'theme', newValue: null });
+      storageEvent({ storageArea: sessionStorage, key: null });
+      expect(calls).toEqual([]);
+    });
+
+    it('ignores a removed login when the server has auth off', () => {
+      setServerAuthOff(true);
+      listen();
+      storageEvent({ oldValue: 'r1', newValue: null });
+      expect(calls).toEqual([]);
+    });
+
+    it('stops listening', () => {
+      const { rerender, unmount } = listen();
+      rerender({ listen: false });
+      storageEvent({ oldValue: 'r1', newValue: null });
+      rerender({ listen: true });
+      unmount();
+      storageEvent({ oldValue: 'r1', newValue: null });
+      expect(calls).toEqual([]);
+    });
   });
 
   it('builds the login URL', () => {

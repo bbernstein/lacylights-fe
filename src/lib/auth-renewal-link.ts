@@ -130,7 +130,7 @@ export const authRenewalLink = new ApolloLink((operation, forward) => {
       // This result is passed on whatever it says, so there is only one retry.
       retry = forward(operation).subscribe({
         next: (retryResult) => {
-          if (retryResult.errors?.some(isRefusal)) unhelpfulToken = getAccessToken();
+          if (retryResult.errors?.some(isRefusal)) unhelpfulToken = getSentToken(operation);
           observer.next(retryResult);
         },
         error: (error) => observer.error(error),

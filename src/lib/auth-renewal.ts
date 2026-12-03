@@ -65,6 +65,11 @@ export function setServerAuthOff(off: boolean): void {
   serverAuthOff = off;
 }
 
+/** Whether the server is known to have auth off. */
+export function isServerAuthOff(): boolean {
+  return serverAuthOff;
+}
+
 /**
  * Reads the lifetime from the token itself (`exp - iat`). Both times come from
  * the server, so a wrong browser clock does not matter.

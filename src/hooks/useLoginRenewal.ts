@@ -1,14 +1,20 @@
 import { useEffect, useRef } from 'react';
-import { LOGIN_ENDED_EVENT, LOGIN_RENEWED_EVENT, startRenewalTimer } from '@/lib/auth-renewal';
+import {
+  isServerAuthOff,
+  LOGIN_ENDED_EVENT,
+  LOGIN_RENEWED_EVENT,
+  startRenewalTimer,
+} from '@/lib/auth-renewal';
+import { getRefreshToken, REFRESH_TOKEN_KEY } from '@/lib/auth-storage';
 
 interface UseLoginRenewalOptions {
-  /** React to the two login events. */
+  /** React to the two login events, and to other tabs that change the login. */
   listen: boolean;
   /** Run the timer that renews the login early. */
   runTimer: boolean;
-  /** The server no longer accepts the login. */
+  /** The server no longer accepts the login, or another tab removed it. */
   onEnded?: () => void;
-  /** The login was renewed. */
+  /** The login was renewed, or another tab stored new tokens. */
   onRenewed?: () => void;
 }
 
@@ -33,9 +39,21 @@ export function useLoginRenewal({
 
     const handleEnded = () => callbacks.current.onEnded?.();
     const handleRenewed = () => callbacks.current.onRenewed?.();
+    /** The browser sends this only for changes that other tabs made. */
+    const handleStorage = (event: StorageEvent) => {
+      if (event.storageArea !== localStorage) return;
+      // The key is null when a tab cleared all of the storage.
+      if (event.key !== REFRESH_TOKEN_KEY && event.key !== null) return;
+
+      if (event.newValue === null && !isServerAuthOff()) handleEnded();
+      // Also after a removal: someone may have signed in again before this tab heard of it.
+      if (getRefreshToken()) handleRenewed();
+    };
+    window.addEventListener('storage', handleStorage);
     window.addEventListener(LOGIN_ENDED_EVENT, handleEnded);
     window.addEventListener(LOGIN_RENEWED_EVENT, handleRenewed);
     return () => {
+      window.removeEventListener('storage', handleStorage);
       window.removeEventListener(LOGIN_ENDED_EVENT, handleEnded);
       window.removeEventListener(LOGIN_RENEWED_EVENT, handleRenewed);
     };

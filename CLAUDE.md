@@ -235,6 +235,16 @@ gets new tokens. Calls made at the same time share one request.
   for `login`, `register`, `refreshToken`, subscriptions or network errors.
 - Trouble with the network or the server keeps the login and tries again later.
   A renewal clears it only for the server answers listed in `ENDED_MESSAGES`.
+- When a login ends, an approved device takes over, or else the login page
+  opens. Either way the old user's cached data is removed: `clearStore()` before
+  the login page, `resetStore()` when a device or a new login takes over. A
+  standalone page also sets the device cookie for any approved device. If that
+  reload hits network trouble, it is tried again.
+- Other tabs notice through the browser's `storage` event (`useLoginRenewal`). A
+  removed login counts as ended, so signing out in one tab signs out the others.
+  New tokens load the user in a tab that has none. A normal renewal changes
+  nothing in a tab that has a user. If a sign-out and a sign-in follow each other
+  quickly, the latest one wins.
 - The due time uses the token's own lifetime (`exp - iat`). Never compare `exp`
   with the browser clock: a device clock can be wrong.
 - A new layout without `AuthProvider` must mount `StandaloneLoginRenewal`, as
