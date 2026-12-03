@@ -250,6 +250,63 @@ describe('EditFixtureModal channel checks', () => {
       emptyModels();
       expectBlocked(overlapMessage('21-21'));
     });
+
+    // In the tests below, the fallback size fits but the picked size does not.
+    it("a picked mode's own size is checked against the 512 limit", () => {
+      const { emptyModels } = renderModal({ fixture: makeFixture({ startChannel: 500 }) });
+      pickMode('mode-20');
+      emptyModels();
+      expectBlocked('Channels exceed DMX limit of 512. Your fixture would use channels 500-519.');
+    });
+
+    it("a picked mode's own size is checked for overlaps", () => {
+      const { emptyModels } = renderModal({ fixture: makeFixture({ startChannel: 10 }) });
+      pickMode('mode-20');
+      emptyModels();
+      expectBlocked(overlapMessage('10-29'));
+    });
+
+    it("a picked model's own size is checked for overlaps", () => {
+      const { emptyModels } = renderModal({ fixture: makeFixture({ startChannel: 18 }) });
+      pickOtherPar();
+      emptyModels();
+      expectBlocked(overlapMessage('18-21'));
+    });
+
+    it("a picked model's mode is checked at that mode's size", () => {
+      const { emptyModels } = renderModal({
+        fixture: makeFixture({ definitionId: 'def-2', modeName: '4-channel', channelCount: 4, startChannel: 10 }),
+      });
+      setField('Model', 'Multi');
+      fireEvent.click(screen.getByRole('button', { name: 'Multi Mode Par' }));
+      pickMode('mode-20');
+      emptyModels();
+      expectBlocked(overlapMessage('10-29'));
+    });
+
+    it('clearing the mode checks the longest mode seen', () => {
+      const { emptyModels } = renderModal({ fixture: makeFixture({ startChannel: 10 }) });
+      pickMode('');
+      emptyModels();
+      expectBlocked(overlapMessage('10-29'));
+    });
+
+    it('a pick whose own size fits is still saved', () => {
+      const { emptyModels } = renderModal();
+      pickMode('mode-20');
+      emptyModels();
+      expect(expectSaved().modeId).toBe('mode-20');
+    });
+
+    it('Auto finds room for the picked size', () => {
+      const { emptyModels } = renderModal({
+        neighbours: [makeNeighbour({ startChannel: 11 })],
+      });
+      pickMode('mode-20');
+      emptyModels();
+      fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+      expect(screen.getByLabelText('Start Channel')).toHaveValue('19');
+    });
   });
 
   describe('rename-only saves', () => {

@@ -38,6 +38,9 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
   // The mode the user picked ('' = "Select mode..."); null = the user has not
   // picked a mode. Picking the fixture's current mode counts as not picked.
   const [pickedModeId, setPickedModeId] = useState<string | null>(null);
+  // The model as it was listed when the user picked it or one of its modes.
+  // The channel checks need its size even if the list is gone by save time.
+  const [pickedModelData, setPickedModelData] = useState<FixtureModelOption | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -170,27 +173,37 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     if (selectedModel) {
       setSelectedDefinitionId(selectedModel.id);
       setPickedModeId(null);
+      setPickedModelData(selectedModel);
     }
   };
 
   const handleModeSelect = (modeId: string) => {
     // Compare now, not on save: the model list may be gone by then.
     setPickedModeId(modeId === (currentMode?.id ?? '') ? null : modeId);
+    setPickedModelData(selectedModelData);
   };
 
-  // How many channels the fixture will use once saved.
-  const footprint = useMemo(() => {
+  // How many channels the fixture will use once saved, as far as the given
+  // model's modes can tell.
+  const footprintFor = (modelData: FixtureModelOption | null) => {
     if (!definitionChanged && !modeChanged) {
       return fixture?.channelCount || currentMode?.channelCount || 1;
     }
-    const modes = selectedModelData?.modes ?? [];
+    const modes = modelData?.modes ?? [];
     const selectedMode = modes.find((mode) => mode.id === selectedModeId);
     if (selectedMode) return selectedMode.channelCount || 1;
     // With no mode the fixture uses the definition's own channels. The model
-    // list doesn't say how many there are; the longest mode is a lower bound.
+    // list doesn't say how many there are; the longest mode is a best estimate.
     const largestMode = Math.max(0, ...modes.map((mode) => mode.channelCount));
     return largestMode || (definitionChanged ? 0 : fixture?.channelCount) || 1;
-  }, [fixture, definitionChanged, modeChanged, currentMode, selectedModelData, selectedModeId]);
+  };
+
+  const listedFootprint = footprintFor(selectedModelData);
+  // If the model list is gone, the listed footprint can be smaller than what
+  // will be saved, so also allow for the size seen when the user picked.
+  const footprint = selectedModelData
+    ? listedFootprint
+    : Math.max(listedFootprint, footprintFor(pickedModelData));
 
   // Auto-select next available channel when toggled
   useEffect(() => {
@@ -207,6 +220,24 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
       }
     }
   }, [autoSelectChannel, universe, selectedModeId, footprint, existingFixtures]);
+
+  // Why the fixture can't be patched at these channels, or null if it can.
+  const findChannelError = (universeNum: number, startChannelNum: number, channelCount: number) => {
+    const endChannel = startChannelNum + channelCount - 1;
+
+    const overlap = findOverlappingFixture(existingFixtures, universeNum, startChannelNum, channelCount);
+    if (overlap) {
+      const overlapEnd = overlap.startChannel + patchedFootprint(overlap) - 1;
+      return `Channel overlap detected with fixture "${overlap.name}" (U${overlap.universe}:${overlap.startChannel}-${overlapEnd}). Your fixture would use channels ${startChannelNum}-${endChannel}.`;
+    }
+
+    // Check if channels exceed DMX limit
+    if (endChannel > 512) {
+      return `Channels exceed DMX limit of 512. Your fixture would use channels ${startChannelNum}-${endChannel}.`;
+    }
+
+    return null;
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -237,18 +268,13 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     // check them: a rename must still work on a rig that already overlaps.
     const addressChanged = universeNum !== fixture.universe || startChannelNum !== fixture.startChannel;
     if (addressChanged || definitionChanged || modeChanged) {
-      const endChannel = startChannelNum + footprint - 1;
-
-      const overlap = findOverlappingFixture(existingFixtures, universeNum, startChannelNum, footprint);
-      if (overlap) {
-        const overlapEnd = overlap.startChannel + patchedFootprint(overlap) - 1;
-        setError(`Channel overlap detected with fixture "${overlap.name}" (U${overlap.universe}:${overlap.startChannel}-${overlapEnd}). Your fixture would use channels ${startChannelNum}-${endChannel}.`);
-        return;
-      }
-
-      // Check if channels exceed DMX limit
-      if (endChannel > 512) {
-        setError(`Channels exceed DMX limit of 512. Your fixture would use channels ${startChannelNum}-${endChannel}.`);
+      // Both sizes are the same unless the model list is gone. Then the listed
+      // one goes first, so a clash it already finds is reported as before.
+      const channelError =
+        findChannelError(universeNum, startChannelNum, listedFootprint) ??
+        findChannelError(universeNum, startChannelNum, footprint);
+      if (channelError) {
+        setError(channelError);
         return;
       }
     }
