@@ -4,6 +4,8 @@ import { useState, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/contexts/AuthContext';
+import { useLoginRenewal } from '@/hooks/useLoginRenewal';
+import { openPage } from '@/lib/page-load';
 import { ExclamationCircleIcon } from '@heroicons/react/24/outline';
 
 interface LoginFormProps {
@@ -23,6 +25,16 @@ export default function LoginForm({ redirectTo = '/' }: LoginFormProps) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+
+  // Someone signed in on another tab: go on with their login, unless something
+  // was typed here.
+  useLoginRenewal({
+    listen: true,
+    runTimer: false,
+    onRenewed: (isSignIn) => {
+      if (isSignIn && !email && !password) openPage(redirectTo);
+    },
+  });
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();

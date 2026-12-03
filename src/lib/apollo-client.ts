@@ -4,11 +4,16 @@ import { GraphQLWsLink } from '@apollo/client/link/subscriptions';
 import { createClient, Client } from 'graphql-ws';
 import { getMainDefinition } from '@apollo/client/utilities';
 import { WEBSOCKET_CONFIG } from '@/constants/websocket';
+import { isRenewalDue, renewLogin } from '@/lib/auth-renewal';
+import { authRenewalLink } from '@/lib/auth-renewal-link';
+import { getAccessToken } from '@/lib/auth-storage';
 import { DEVICE_ID_KEY } from '@/lib/device';
-
-// Runtime configuration cache
-let runtimeConfig: { graphqlUrl: string; graphqlWsUrl: string } | null = null;
-let configPromise: Promise<{ graphqlUrl: string; graphqlWsUrl: string }> | null = null;
+import {
+  ensureRuntimeConfig,
+  fetchRuntimeConfig,
+  getGraphQLUrl,
+  getWebSocketUrl,
+} from '@/lib/runtime-config';
 
 // Mutable WebSocket client reference - can be recreated on reconnect
 export let wsClient: Client | null = null;
@@ -17,71 +22,10 @@ let wsLink: GraphQLWsLink | null = null;
 // Flag to prevent multiple simultaneous reconnection attempts
 let isReconnecting = false;
 
-// Fetch runtime configuration from API endpoint
-async function fetchRuntimeConfig(): Promise<{ graphqlUrl: string; graphqlWsUrl: string }> {
-  if (runtimeConfig) {
-    return runtimeConfig;
-  }
-
-  if (configPromise) {
-    return configPromise;
-  }
-
-  configPromise = (async () => {
-    try {
-      const response = await fetch('/api/config');
-      if (response.ok) {
-        runtimeConfig = await response.json();
-        return runtimeConfig!;
-      }
-    } catch (error) {
-      console.warn('Failed to fetch runtime config, using defaults:', error);
-    }
-
-    // Fallback to env vars (baked at build time) or defaults if API fetch fails
-    runtimeConfig = {
-      graphqlUrl: process.env.NEXT_PUBLIC_GRAPHQL_URL || 'http://localhost:4000/graphql',
-      graphqlWsUrl: process.env.NEXT_PUBLIC_GRAPHQL_WS_URL || 'ws://localhost:4000/graphql',
-    };
-    return runtimeConfig;
-  })();
-
-  return configPromise;
-}
-
-// Determine URLs based on environment
-// In production (behind nginx), use relative paths
-// In development or Mac app, use runtime configuration
-function getGraphQLUrl(): string {
-  if (typeof window !== 'undefined' && window.location.hostname !== 'localhost') {
-    // Production: use relative path (nginx proxy)
-    return `${window.location.protocol}//${window.location.host}/graphql`;
-  }
-
-  // Mac app or development: use cached config, env vars, or default
-  return runtimeConfig?.graphqlUrl || process.env.NEXT_PUBLIC_GRAPHQL_URL || 'http://localhost:4000/graphql';
-}
-
-async function getWebSocketUrl(): Promise<string> {
-  if (typeof window !== 'undefined' && window.location.hostname !== 'localhost') {
-    // Production: use WebSocket with current host (nginx proxy)
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${wsProtocol}//${window.location.host}/ws`;
-  }
-
-  // Mac app or development: ensure config is loaded first
-  if (!runtimeConfig) {
-    await fetchRuntimeConfig();
-  }
-  return runtimeConfig?.graphqlWsUrl || process.env.NEXT_PUBLIC_GRAPHQL_WS_URL || 'ws://localhost:4000/graphql';
-}
-
 // Custom link that fetches config before making requests
 const configLink = setContext(async (_, { headers }) => {
   // Fetch runtime config on first request if we're on localhost
-  if (typeof window !== 'undefined' && window.location.hostname === 'localhost' && !runtimeConfig) {
-    await fetchRuntimeConfig();
-  }
+  await ensureRuntimeConfig();
   return { headers };
 });
 
@@ -92,6 +36,15 @@ const httpLink = createHttpLink({
   // We keep Bearer token support as fallback for compatibility
   credentials: 'include',
 });
+
+// The device ID, or null if there is none or storage is blocked
+function getStoredDeviceId(): string | null {
+  try {
+    return localStorage.getItem(DEVICE_ID_KEY);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Creates a new WebSocket client and link.
@@ -106,9 +59,14 @@ function createWsClient(): void {
     // Use async URL function to ensure config is loaded before connecting
     url: async () => getWebSocketUrl(),
     lazy: true, // Don't connect until first subscription
-    connectionParams: () => {
-      const token = localStorage.getItem('token');
-      const deviceId = localStorage.getItem(DEVICE_ID_KEY);
+    // Must never reject: graphql-ws would then stop reconnecting
+    connectionParams: async () => {
+      if (isRenewalDue()) {
+        await renewLogin();
+      }
+      // Read the token after the wait, because it may be new
+      const token = getAccessToken();
+      const deviceId = getStoredDeviceId();
       return {
         authorization: token ? `Bearer ${token}` : '',
         // Include device fingerprint for device-based authentication
@@ -300,7 +258,7 @@ const deviceLink = setContext((_, { headers }) => {
 
 // Use split link to route subscriptions to WebSocket and queries/mutations to HTTP
 // Uses dynamicWsLink so we can swap the underlying wsLink on reconnection
-// Link chain: configLink -> authLink -> deviceLink -> httpLink
+// Link chain: configLink -> authRenewalLink -> authLink -> deviceLink -> httpLink
 const splitLink = typeof window !== 'undefined' && wsLink ? split(
   ({ query }) => {
     const definition = getMainDefinition(query);
@@ -310,8 +268,8 @@ const splitLink = typeof window !== 'undefined' && wsLink ? split(
     );
   },
   dynamicWsLink,
-  from([configLink, authLink, deviceLink, httpLink]),
-) : from([configLink, authLink, deviceLink, httpLink]);
+  from([configLink, authRenewalLink, authLink, deviceLink, httpLink]),
+) : from([configLink, authRenewalLink, authLink, deviceLink, httpLink]);
 
 const apolloClient = new ApolloClient({
   link: splitLink,
