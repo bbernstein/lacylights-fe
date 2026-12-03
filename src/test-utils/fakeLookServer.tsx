@@ -237,8 +237,6 @@ export function createFakeLookServer(): FakeLookServer {
       }
       case 'ActivateLook':
         return reply({ setLookLive: true });
-      case 'GetCurrentActiveLook':
-        return reply({ currentActiveLook: null });
       case 'StartPreviewSession':
         return reply({
           startPreviewSession: {
@@ -254,10 +252,6 @@ export function createFakeLookServer(): FakeLookServer {
         return reply({ cancelPreviewSession: true });
       case 'InitializePreviewWithLook':
         return reply({ initializePreviewWithLook: true });
-      case 'UpdatePreviewChannel':
-        return reply({ updatePreviewChannel: true });
-      case 'UpdatePreviewChannels':
-        return reply({ updatePreviewChannels: true });
       default:
         throw new Error(`fakeLookServer: unexpected operation "${operationName}"`);
     }

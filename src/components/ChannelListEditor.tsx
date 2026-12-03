@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
-import { useQuery, useMutation } from '@apollo/client';
+import { useQuery, useMutation, useApolloClient } from '@apollo/client';
 import { useCurrentActiveLook } from '@/hooks/useCurrentActiveLook';
 import { GET_LOOK, UPDATE_LOOK, START_PREVIEW_SESSION, CANCEL_PREVIEW_SESSION, UPDATE_PREVIEW_CHANNEL, INITIALIZE_PREVIEW_WITH_LOOK } from '@/graphql/looks';
 import { GET_PROJECT_FIXTURES, REORDER_LOOK_FIXTURES } from '@/graphql/fixtures';
@@ -30,6 +30,14 @@ import ChannelSlider from './ChannelSlider';
 import { generateUUID } from '@/utils/uuid';
 import { sparseToDense, denseToSparse } from '@/utils/channelConversion';
 import { useUndoStack, UndoDelta, FixtureDelta, UndoAction } from '@/hooks/useUndoStack';
+import {
+  SaveMessage,
+  DELETED_FIXTURES_NOTICE,
+  fetchProjectFixtureIds,
+  getSaveErrorMessage,
+  leaveOutDeletedFixtures,
+} from '@/utils/staleFixtures';
+import { LookSaveMessage } from './LookEditorBottomActions';
 import { SharedEditorState } from './LookEditorLayout';
 
 interface ChannelListEditorProps {
@@ -54,6 +62,12 @@ interface ChannelListEditorProps {
 // Extended FixtureValue interface with lookOrder for sorting
 interface LookFixtureValue extends FixtureValue {
   lookOrder?: number;
+}
+
+/** One fixture as it is sent to the server */
+interface SentFixtureValue {
+  fixtureId: string;
+  channels: { offset: number; value: number }[];
 }
 
 interface ColorSwatchProps {
@@ -367,7 +381,17 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
 
   const [lookName, setLookName] = useState('');
   const [lookDescription, setLookDescription] = useState('');
+  // Sort and reorder errors
   const [error, setError] = useState<string | null>(null);
+  // Text about this editor's last save
+  const [saveMessage, setSaveMessage] = useState<SaveMessage | null>(null);
+  // True from the click on Save until the saved look is loaded again
+  const [saving, setSaving] = useState(false);
+  const client = useApolloClient();
+
+  // While a save runs, in this editor or in the parent, switches and paste do
+  // nothing: the reload after the save would undo them
+  const switchesLocked = saving || sharedState?.saveStatus === 'saving';
 
   // Preview mode state
   const [previewMode, setPreviewMode] = useState(false);
@@ -623,10 +647,8 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
   // Check if the look being edited is currently active
   const isLookCurrentlyActive = currentActiveLook?.id === lookId;
 
-  const [updateLook, { loading: updating }] = useMutation(UPDATE_LOOK, {
+  const [updateLook] = useMutation(UPDATE_LOOK, {
     onCompleted: () => {
-      // Refetch to get latest data
-      refetchLook();
       // When using shared state, don't close after saving - just save and stay in editor
       // This prevents the confusing behavior of showing the unsaved changes modal
       // User can manually switch views or close when ready
@@ -634,16 +656,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
         handleClose();
       }
     },
-    onError: (error) => {
-
-      if (error.graphQLErrors?.length > 0) {
-        setError(error.graphQLErrors[0].message);
-      } else if (error.networkError) {
-        setError(`Network error: ${error.networkError.message}`);
-      } else {
-        setError(error.message);
-      }
-    },
+    // No onError: with it, Apollo would hide the error from handleSubmit
   });
 
   const [startPreviewSession] = useMutation(START_PREVIEW_SESSION, {
@@ -822,6 +835,8 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
 
   // Toggle a channel's active state
   const handleToggleChannelActive = useCallback((fixtureId: string, channelIndex: number, isActive: boolean) => {
+    if (switchesLocked) return;
+
     // If using shared state, delegate to parent's handler
     if (useSharedState && sharedState) {
       sharedState.onToggleChannelActive(fixtureId, channelIndex, isActive);
@@ -840,7 +855,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
       newMap.set(fixtureId, fixtureSet);
       return newMap;
     });
-  }, [useSharedState, sharedState]);
+  }, [switchesLocked, useSharedState, sharedState]);
 
   // Helper to apply undo action (handles all action types)
   const applyUndoAction = useCallback((action: UndoAction) => {
@@ -1199,7 +1214,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
   }, [channelValues, activeChannels]);
 
   const handlePasteFixture = useCallback((fixtureId: string) => {
-    if (!copiedChannelValues) return;
+    if (!copiedChannelValues || switchesLocked) return;
 
     const currentValues = channelValues.get(fixtureId);
     if (!currentValues) return;
@@ -1267,7 +1282,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
         });
       }
     }
-  }, [copiedChannelValues, copiedActiveChannels, channelValues, useSharedState, sharedState, previewMode, previewSessionId, updatePreviewChannel]);
+  }, [copiedChannelValues, switchesLocked, copiedActiveChannels, channelValues, useSharedState, sharedState, previewMode, previewSessionId, updatePreviewChannel]);
 
   // Helper to get available fixtures that aren't already in the look
   const availableFixtures = useMemo(() => {
@@ -1511,15 +1526,11 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-
-    if (!look) return;
-
+  /** What a save would send now */
+  const buildSaveInput = () => {
     // Build fixture values from active fixtures
     // Convert dense format to sparse for mutation, but only include active channels
-    const fixtureValues = activeFixtureValues.map((fixtureValue: LookFixtureValue) => {
+    const fixtureValues: SentFixtureValue[] = activeFixtureValues.map((fixtureValue: LookFixtureValue) => {
       const fixtureId = fixtureValue.fixture.id;
       const localDense = channelValues.get(fixtureId);
       const fixtureActiveChannels = activeChannels.get(fixtureId);
@@ -1547,16 +1558,61 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
       }
     });
 
-    updateLook({
-      variables: {
-        id: look.id,
-        input: {
-          name: lookName,
-          description: lookDescription || undefined,
-          fixtureValues,
+    return {
+      lookId: look?.id,
+      name: lookName,
+      description: lookDescription,
+      fixtureValues,
+      removedFixtures,
+    };
+  };
+
+  // The newest edits, for a save that waits for the fixture check
+  const buildSaveInputRef = useRef(buildSaveInput);
+  useEffect(() => {
+    buildSaveInputRef.current = buildSaveInput;
+  });
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!look || saving) return;
+
+    setError(null);
+    setSaveMessage(null);
+    setSaving(true);
+    try {
+      const currentIds = await fetchProjectFixtureIds(client, look.project?.id);
+      // Collect the edits only now, so that newer ones are saved too, unless
+      // another look was opened meanwhile
+      let sent = buildSaveInputRef.current();
+      if (sent.lookId !== look.id) sent = buildSaveInput();
+      const { fixtureValues, droppedIds } = leaveOutDeletedFixtures(
+        sent.fixtureValues,
+        currentIds,
+        sent.removedFixtures
+      );
+
+      await updateLook({
+        variables: {
+          id: look.id,
+          input: {
+            // A look needs a name, so one that is empty while it is retyped is not sent
+            name: sent.name.trim() ? sent.name : lookName,
+            description: sent.description || undefined,
+            fixtureValues,
+          },
         },
-      },
-    });
+      });
+      if (droppedIds.length > 0) {
+        setSaveMessage({ kind: 'notice', text: DELETED_FIXTURES_NOTICE });
+      }
+      // Refetch to get latest data; the save itself worked even if this fails
+      await refetchLook().catch(() => {});
+    } catch (saveError) {
+      setSaveMessage({ kind: 'error', text: getSaveErrorMessage(saveError) });
+    } finally {
+      setSaving(false);
+    }
   };
 
   // Helper function to apply all current look values to preview
@@ -1615,6 +1671,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
     setLookName('');
     setLookDescription('');
     setError(null);
+    setSaveMessage(null);
     setPreviewError(null);
     setShowAddFixtures(false);
     setSelectedFixturesToAdd(new Set());
@@ -1787,13 +1844,23 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
                   )}
                   <button
                     type="submit"
-                    disabled={updating || !lookName.trim()}
+                    disabled={saving || !lookName.trim()}
                     className="inline-flex justify-center rounded-md border border-transparent bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {updating ? 'Saving...' : 'Save Changes'}
+                    {saving ? 'Saving...' : 'Save Changes'}
                   </button>
                 </div>
               </div>
+
+              {/* Result of this editor's last save */}
+              {saveMessage && (
+                <LookSaveMessage
+                  message={saveMessage}
+                  onDismiss={() => setSaveMessage(null)}
+                  className="flex rounded-md"
+                  testId="channel-list-save-message"
+                />
+              )}
 
               {/* Preview Mode Toggle */}
               <div className="flex items-center justify-between p-4 bg-gray-100 dark:bg-gray-700/50 rounded-lg border border-gray-300 dark:border-gray-600">
@@ -2179,7 +2246,7 @@ export default function ChannelListEditor({ lookId, onClose, sharedState, onDirt
         onSave={handleModalSave}
         onDiscard={handleModalDiscard}
         onCancel={handleModalCancel}
-        saveInProgress={updating}
+        saveInProgress={saving}
       />
     </div>
   );
