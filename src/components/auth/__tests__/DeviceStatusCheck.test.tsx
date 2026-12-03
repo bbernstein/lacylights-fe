@@ -29,7 +29,6 @@ const createCheckDeviceMock = (
     __typename: 'Device',
     id: 'device-1',
     name: TEST_DEVICE_NAME,
-    fingerprint,
     isAuthorized: status === 'approved',
     defaultRole: 'OPERATOR',
     lastSeenAt: '2024-01-01T12:00:00Z',

@@ -3,7 +3,7 @@
 import { useAuth } from '@/contexts/AuthContext';
 import { useUserMode } from '@/contexts/UserModeContext';
 import { useQuery, useMutation } from '@apollo/client';
-import { GET_AUTH_SETTINGS, GET_USERS, GET_DEVICES, UPDATE_AUTH_SETTINGS } from '@/graphql/auth';
+import { GET_AUTH_SETTINGS, GET_USERS, GET_DEVICE_SUMMARIES, UPDATE_AUTH_SETTINGS } from '@/graphql/auth';
 import {
   UserGroupIcon,
   ShieldCheckIcon,
@@ -43,7 +43,7 @@ export default function UsersAccessSection() {
   });
 
   // Fetch devices list (only when auth is enabled and user can manage)
-  const { data: devicesData, loading: devicesLoading } = useQuery(GET_DEVICES, {
+  const { data: devicesData, loading: devicesLoading } = useQuery(GET_DEVICE_SUMMARIES, {
     skip: !isAuthEnabled || !canManageUsers,
   });
 
