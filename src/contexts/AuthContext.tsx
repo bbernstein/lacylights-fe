@@ -195,9 +195,12 @@ export function AuthProvider({ children }: AuthProviderProps) {
    * Attempt device-based authentication fallback.
    * Queries the backend to check if this device is authorized and has a default user.
    * Returns true if device auth succeeded. An answer is ignored if `isCurrent`
-   * says that it came too late.
+   * says that it came too late. `loadData` runs before the device user is shown.
    */
-  const tryDeviceAuth = useCallback(async (isCurrent: () => boolean = () => true): Promise<boolean> => {
+  const tryDeviceAuth = useCallback(async (
+    isCurrent: () => boolean = () => true,
+    loadData?: () => Promise<void>
+  ): Promise<boolean> => {
     try {
       const fingerprint = getOrCreateDeviceId();
       if (!fingerprint) return false;
@@ -208,12 +211,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
         fetchPolicy: 'network-only',
       });
 
-      if (!isCurrent()) return false;
-
       const deviceAuth = data?.checkDeviceAuthorization as DeviceAuthStatus | undefined;
       if (deviceAuth?.isAuthorized && deviceAuth.defaultUser) {
         const deviceUser = buildDeviceAuthUser(deviceAuth);
-        if (deviceUser) {
+        if (deviceUser && isCurrent()) await loadData?.();
+        if (deviceUser && isCurrent()) {
           setUser(deviceUser);
           setIsDeviceAuth(true);
           setDeviceName(deviceAuth.device?.name ?? null);
@@ -224,12 +226,22 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } catch {
       // Device auth check failed - silently continue
     }
+    if (!isCurrent()) return false;
     // Device auth did not succeed — clear any stale cookie/state
     clearDeviceAuthCookie();
     setIsDeviceAuth(false);
     setDeviceName(null);
     return false;
   }, [apolloClient]);
+
+  /**
+   * Notes that the login changes now, so that everything that still works on an
+   * earlier change stops. Returns whether this change is still the latest one.
+   */
+  const startLoginChange = useCallback(() => {
+    const thisChange = ++lastLoginChange.current;
+    return () => lastLoginChange.current === thisChange;
+  }, []);
 
   /**
    * Loads the signed-in user. Returns null if there is none or the request failed.
@@ -256,12 +268,23 @@ export function AuthProvider({ children }: AuthProviderProps) {
    * Removes the cached data of the user whose login ended.
    */
   const removeOldData = useCallback(async () => {
+    hasOldData.current = false;
     try {
       await apolloClient.clearStore();
     } catch {
       // Ignore errors - the data is removed first
     }
   }, [apolloClient]);
+
+  // When the page is left, nothing may act for it later. The old data must
+  // still go.
+  useEffect(
+    () => () => {
+      startLoginChange();
+      if (hasOldData.current) void removeOldData();
+    },
+    [startLoginChange, removeOldData]
+  );
 
   /**
    * Notes that the server has auth on, even if the check at page load failed.
@@ -343,8 +366,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
    * login page. A new login that arrives meanwhile wins.
    */
   const handleLoginEnded = useCallback(async () => {
-    const thisChange = ++lastLoginChange.current;
-    const isLatest = () => lastLoginChange.current === thisChange;
+    const isLatest = startLoginChange();
 
     // At once: new tokens may arrive before the next render
     hasSignedInUser.current = false;
@@ -352,22 +374,23 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setUser(null);
     noteAuthOn();
 
-    const deviceAuthSucceeded = await tryDeviceAuth(isLatest);
+    const deviceAuthSucceeded = await tryDeviceAuth(isLatest, async () => {
+      try {
+        // Do not keep showing data that only the old user could see
+        await apolloClient.resetStore();
+      } catch {
+        // Ignore errors - each component shows its own
+      }
+    });
     if (!isLatest()) return;
 
-    hasOldData.current = false;
-    if (!deviceAuthSucceeded) {
-      await removeOldData();
-      goToLoginPage();
+    if (deviceAuthSucceeded) {
+      hasOldData.current = false;
       return;
     }
-    try {
-      // Do not keep showing data that only the old user could see
-      await apolloClient.resetStore();
-    } catch {
-      // Ignore errors - each component shows its own
-    }
-  }, [tryDeviceAuth, removeOldData, noteAuthOn, goToLoginPage, apolloClient]);
+    await removeOldData();
+    goToLoginPage();
+  }, [startLoginChange, tryDeviceAuth, removeOldData, noteAuthOn, goToLoginPage, apolloClient]);
 
   /**
    * The login was renewed. If the page has no signed-in user, load the user
@@ -377,27 +400,31 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const handleLoginRenewed = useCallback(async () => {
     if (hasSignedInUser.current) return;
 
-    const thisChange = ++lastLoginChange.current;
+    const isLatest = startLoginChange();
     const renewedUser = await loadUser();
-    if (lastLoginChange.current !== thisChange) return;
-
-    if (renewedUser) {
-      setUser(renewedUser);
-      noteAuthOn();
-      setIsDeviceAuth(false);
-      setDeviceName(null);
-      clearDeviceAuthCookie();
-    }
+    if (!isLatest()) return;
 
     const removeFirst = hasOldData.current;
     if (!renewedUser && !removeFirst) return;
-    hasOldData.current = false;
+    if (renewedUser) {
+      setUser(null); // a device user, until the new user's data is here
+      noteAuthOn();
+    }
     try {
       await (removeFirst ? apolloClient.resetStore() : apolloClient.reFetchObservableQueries());
     } catch {
       // Ignore errors - each component shows its own
     }
-  }, [loadUser, noteAuthOn, apolloClient]);
+    if (!isLatest()) return;
+
+    hasOldData.current = false;
+    if (renewedUser) {
+      setUser(renewedUser);
+      setIsDeviceAuth(false);
+      setDeviceName(null);
+      clearDeviceAuthCookie();
+    }
+  }, [startLoginChange, loadUser, noteAuthOn, apolloClient]);
 
   // During page load, only note what happened. Page load then acts on it.
   const noteEndedDuringLoad = useCallback(() => {
@@ -436,6 +463,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
     });
 
     if (data?.login) {
+      startLoginChange();
+      hasOldData.current = false; // resetStore() below removes it
       storeTokens(data.login.accessToken, data.login.refreshToken);
       // Clear device auth state — we're upgrading to JWT
       setIsDeviceAuth(false);
@@ -451,7 +480,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } else {
       throw new Error('Login failed');
     }
-  }, [loginMutation, fetchMe, apolloClient]);
+  }, [loginMutation, fetchMe, apolloClient, startLoginChange]);
 
   /**
    * Logout current session.
@@ -463,6 +492,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // Ignore errors - we're logging out anyway
     }
 
+    const isLatest = startLoginChange();
+    hasOldData.current = false; // resetStore() below removes it
     clearTokens();
     setUser(null);
     setIsDeviceAuth(false);
@@ -472,8 +503,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
     await apolloClient.resetStore();
 
     // Try device auth fallback — approved devices stay authenticated
-    await tryDeviceAuth();
-  }, [logoutMutation, apolloClient, tryDeviceAuth]);
+    await tryDeviceAuth(isLatest);
+  }, [logoutMutation, apolloClient, tryDeviceAuth, startLoginChange]);
 
   /**
    * Logout all sessions for current user.
@@ -485,6 +516,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // Ignore errors - we're logging out anyway
     }
 
+    const isLatest = startLoginChange();
+    hasOldData.current = false; // resetStore() below removes it
     clearTokens();
     setUser(null);
     setIsDeviceAuth(false);
@@ -494,8 +527,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
     await apolloClient.resetStore();
 
     // Try device auth fallback — approved devices stay authenticated
-    await tryDeviceAuth();
-  }, [logoutAllMutation, apolloClient, tryDeviceAuth]);
+    await tryDeviceAuth(isLatest);
+  }, [logoutAllMutation, apolloClient, tryDeviceAuth, startLoginChange]);
 
   /**
    * Refresh the current session.
@@ -525,6 +558,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
     });
 
     if (data?.register) {
+      startLoginChange();
+      hasOldData.current = false; // resetStore() below removes it
       storeTokens(data.register.accessToken, data.register.refreshToken);
       // Fetch full user profile after storing tokens
       const { data: meData } = await fetchMe();
@@ -536,7 +571,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } else {
       throw new Error('Registration failed');
     }
-  }, [registerMutation, fetchMe, apolloClient]);
+  }, [registerMutation, fetchMe, apolloClient, startLoginChange]);
 
   /**
    * Check if user has a specific permission.

@@ -240,11 +240,15 @@ gets new tokens. Calls made at the same time share one request.
   the login page, `resetStore()` when a device or a new login takes over. A
   standalone page also sets the device cookie for any approved device. If that
   reload hits network trouble, it is tried again.
+- Load the new data before you show the new user or device (`AuthContext`).
+  `ProjectProvider` creates a project when the list has none of the active group,
+  so it must never see somebody else's list.
 - Other tabs notice through the browser's `storage` event (`useLoginRenewal`). A
   removed login counts as ended, so signing out in one tab signs out the others.
-  New tokens load the user in a tab that has none. A normal renewal changes
-  nothing in a tab that has a user. If a sign-out and a sign-in follow each other
-  quickly, the latest one wins.
+  New tokens load the user in a tab that has none. A sign-in elsewhere reloads a
+  standalone page that had no login. A normal renewal changes nothing in a tab
+  that has a user. If sign-outs and sign-ins follow each other quickly, in any
+  tab, the latest one wins.
 - The due time uses the token's own lifetime (`exp - iat`). Never compare `exp`
   with the browser clock: a device clock can be wrong.
 - A new layout without `AuthProvider` must mount `StandaloneLoginRenewal`, as

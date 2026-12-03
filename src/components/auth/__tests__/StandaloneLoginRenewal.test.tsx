@@ -245,6 +245,58 @@ describe('StandaloneLoginRenewal', () => {
     });
   });
 
+  describe('when another tab signs in and this page has no login', () => {
+    const signInElsewhere = async (token: string) => {
+      localStorage.setItem('token', 'a9');
+      localStorage.setItem('refreshToken', token);
+      localStorage.setItem('tokenReceivedAt', String(Date.now()));
+      act(() => { storageEvent(null, token); });
+      await advance(0);
+    };
+
+    it('reloads the data once after a device took over', async () => {
+      await renderPage([deviceMock(true)]);
+      await endLogin();
+      expect(resetStore).toHaveBeenCalledTimes(1);
+
+      await signInElsewhere('r9');
+      expect(resetStore).toHaveBeenCalledTimes(2);
+      expect(mockPush).not.toHaveBeenCalled();
+
+      // Later renewals are normal
+      localStorage.setItem('refreshToken', 'r10');
+      act(() => { storageEvent('r9', 'r10'); });
+      await advance(0);
+      expect(resetStore).toHaveBeenCalledTimes(2);
+    });
+
+    it('reloads the data once when the page never had a login', async () => {
+      await renderPage();
+      await signInElsewhere('r9');
+
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+  });
+
+  it('removes the old data when the page is left before the device check is answered', async () => {
+    const { unmount } = await renderPage([{ ...deviceMock(false), delay: 1000 }]);
+    await endLogin();
+    expect(clearStore).not.toHaveBeenCalled();
+    unmount();
+
+    expect(clearStore).toHaveBeenCalledTimes(1);
+    await advance(1000);
+    expect(clearStore).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes nothing when the page is left and no login ended', async () => {
+    const { unmount } = await renderPage();
+    unmount();
+
+    expect(clearStore).not.toHaveBeenCalled();
+  });
+
   it('asks once when auth is off', async () => {
     storeDueLogin();
     refreshFetch.mockReturnValue({

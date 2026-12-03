@@ -110,6 +110,18 @@ const answers: Record<string, () => Record<string, unknown>> = {
   GetAuthEnabled: () => ({ authEnabled: authEnabled() }),
   GetMe: () => ({ me: me() }),
   CheckDeviceAuthorization: () => ({ checkDeviceAuthorization: deviceStatus() }),
+  Login: () => ({ login: signInPayload }),
+  Register: () => ({ register: signInPayload }),
+  Logout: () => ({ logout: true }),
+  LogoutAll: () => ({ logoutAll: true }),
+};
+
+const signInPayload = {
+  __typename: 'AuthPayload',
+  user: { ...user, __typename: 'User' },
+  accessToken: FRESH_TOKEN,
+  refreshToken: 'r9',
+  expiresAt: '2026-12-02T12:15:00Z',
 };
 
 /** Answers that wait until the test lets them go, by request name. */
@@ -775,6 +787,169 @@ describe('AuthContext login renewal', () => {
       expect(shown()).toBe('user@example.com');
       expect(clearStore).toHaveBeenCalledTimes(1);
       expect(resetStore).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('while the device check after an end is waiting', () => {
+    it.each([
+      ['sign-in', () => auth.login('new@example.com', 'x')],
+      ['registration', () => auth.register({ email: 'new@example.com', password: 'x' })],
+    ])('a %s on this page wins', async (_name, signIn) => {
+      deviceStatus.mockReturnValue(approvedDevice);
+      const { unmount } = await renderApp();
+      const release = hold('CheckDeviceAuthorization');
+      signOutElsewhere();
+      await advance(0);
+
+      me.mockReturnValue(newUser);
+      await act(async () => { await signIn(); });
+      expect(resetStore).toHaveBeenCalledTimes(1); // the old user's data is gone
+      release();
+      await advance(0);
+
+      expect(shown()).toBe('new@example.com');
+      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
+      expect(tokens()).toEqual([FRESH_TOKEN, 'r9']);
+      expect(clearStore).not.toHaveBeenCalled();
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(mockPush).not.toHaveBeenCalled();
+
+      // Leaving the login page keeps the new user's data
+      unmount();
+      expect(clearStore).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['sign-out', () => auth.logout()],
+      ['sign-out everywhere', () => auth.logoutAll()],
+    ])('a %s on this page wins', async (_name, signOut) => {
+      deviceStatus.mockReturnValue(approvedDevice);
+      const { unmount } = await renderApp();
+      const release = hold('CheckDeviceAuthorization');
+      signOutElsewhere();
+      await advance(0);
+
+      let done: Promise<void> | undefined;
+      act(() => { done = signOut(); });
+      await advance(0);
+      release();
+      await act(async () => { await done; });
+      await advance(0);
+
+      expect(shown()).toBe('device@example.com');
+      expect(mockPush).not.toHaveBeenCalled();
+
+      unmount();
+      expect(clearStore).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['sign-out', () => auth.logout()],
+      ['sign-out everywhere', () => auth.logoutAll()],
+    ])('a sign-in elsewhere wins over a %s on this page', async (_name, signOut) => {
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+      const release = hold('CheckDeviceAuthorization');
+      let done: Promise<void> | undefined;
+      act(() => { done = signOut(); });
+      await advance(0);
+
+      me.mockReturnValue(newUser);
+      signInElsewhere();
+      await advance(0);
+      release();
+      await act(async () => { await done; });
+      await advance(0);
+
+      expect(shown()).toBe('new@example.com');
+      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
+      expect(document.cookie).not.toContain('lacylights_device_auth');
+    });
+
+    it('leaving the page removes the old data and opens no login page', async () => {
+      const { unmount } = await renderApp();
+      const release = hold('CheckDeviceAuthorization');
+      signOutElsewhere();
+      await advance(0);
+      expect(clearStore).not.toHaveBeenCalled();
+
+      unmount();
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      release();
+      await advance(0);
+
+      expect(clearStore).toHaveBeenCalledTimes(1);
+      expect(mockPush).not.toHaveBeenCalled();
+    });
+
+    it('a late answer changes nothing after the page was left', async () => {
+      const { unmount } = await renderApp();
+      const release = hold('CheckDeviceAuthorization');
+      signOutElsewhere();
+      await advance(0);
+      unmount();
+
+      // The next page uses the device
+      document.cookie = 'lacylights_device_auth=1; path=/';
+      release();
+      await advance(0);
+
+      expect(document.cookie).toContain('lacylights_device_auth=1');
+    });
+
+    it('a sign-in elsewhere replaces a device whose data is still loading', async () => {
+      deviceStatus.mockReturnValue(approvedDevice);
+      let loaded!: () => void;
+      await renderApp();
+      resetStore.mockReturnValueOnce(new Promise<void>((resolve) => { loaded = resolve; }));
+      signOutElsewhere();
+      await advance(0);
+      me.mockReturnValue(newUser);
+      signInElsewhere();
+      await advance(0);
+      loaded();
+      await advance(0);
+
+      expect(shown()).toBe('new@example.com');
+      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
+      expect(resetStore).toHaveBeenCalledTimes(2); // also removes what the device loaded
+    });
+
+    it('a sign-out elsewhere wins while the data of a new user is still loading', async () => {
+      await renderApp();
+      let loaded!: () => void;
+      reFetchQueries.mockReturnValueOnce(new Promise((resolve) => { loaded = () => resolve([]); }));
+      await dispatch(LOGIN_ENDED_EVENT);
+      mockPush.mockReset();
+      signInElsewhere();
+      await advance(0);
+      signOutElsewhere();
+      await advance(0);
+      loaded();
+      await advance(0);
+
+      expect(shown()).toBe('nobody');
+      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+    });
+
+    it('once a device took over, a sign-in elsewhere removes no old data again', async () => {
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+      signOutElsewhere();
+      await advance(0);
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      signInElsewhere();
+      await advance(0);
+
+      expect(shown()).toBe('user@example.com');
+      expect(resetStore).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaving the page removes nothing when no login ended', async () => {
+      const { unmount } = await renderApp();
+      unmount();
+
+      expect(clearStore).not.toHaveBeenCalled();
     });
   });
 

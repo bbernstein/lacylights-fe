@@ -14,8 +14,11 @@ interface UseLoginRenewalOptions {
   runTimer: boolean;
   /** The server no longer accepts the login, or another tab removed it. */
   onEnded?: () => void;
-  /** The login was renewed, or another tab stored new tokens. */
-  onRenewed?: () => void;
+  /**
+   * The login was renewed, or another tab stored new tokens. `isSignIn` is true
+   * if another tab stored them while there was no login.
+   */
+  onRenewed?: (isSignIn: boolean) => void;
 }
 
 /**
@@ -38,7 +41,7 @@ export function useLoginRenewal({
     if (!listen) return;
 
     const handleEnded = () => callbacks.current.onEnded?.();
-    const handleRenewed = () => callbacks.current.onRenewed?.();
+    const handleRenewed = () => callbacks.current.onRenewed?.(false);
     /** The browser sends this only for changes that other tabs made. */
     const handleStorage = (event: StorageEvent) => {
       if (event.storageArea !== localStorage) return;
@@ -47,7 +50,9 @@ export function useLoginRenewal({
 
       if (event.newValue === null && !isServerAuthOff()) handleEnded();
       // Also after a removal: someone may have signed in again before this tab heard of it.
-      if (getRefreshToken()) handleRenewed();
+      if (getRefreshToken()) {
+        callbacks.current.onRenewed?.(event.oldValue === null && event.newValue !== null);
+      }
     };
     window.addEventListener('storage', handleStorage);
     window.addEventListener(LOGIN_ENDED_EVENT, handleEnded);

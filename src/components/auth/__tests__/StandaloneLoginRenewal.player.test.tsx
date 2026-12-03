@@ -205,6 +205,29 @@ describe('the player when a device takes over', () => {
     expect(resetStore).toHaveBeenCalledTimes(1);
   });
 
+  it('stops trying when someone signs in elsewhere', async () => {
+    const { client } = await renderPlayer();
+    const resetStore = jest.spyOn(client, 'resetStore');
+    getCueList.mockImplementation(offline);
+    await endLogin();
+    localStorage.setItem('token', 'a9');
+    localStorage.setItem('refreshToken', 'r9');
+    localStorage.setItem('tokenReceivedAt', String(Date.now()));
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'refreshToken', oldValue: null, newValue: 'r9', storageArea: localStorage,
+        })
+      );
+    });
+    await advance(0);
+    expect(resetStore).toHaveBeenCalledTimes(2);
+
+    // Only the second one is tried again
+    await advance(RENEWAL_CHECK_MS);
+    expect(resetStore).toHaveBeenCalledTimes(3);
+  });
+
   it('stops trying when the login ends again', async () => {
     const { client } = await renderPlayer();
     const resetStore = jest.spyOn(client, 'resetStore');

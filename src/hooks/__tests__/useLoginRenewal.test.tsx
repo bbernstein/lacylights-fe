@@ -156,6 +156,24 @@ describe('useLoginRenewal', () => {
       expect(calls).toEqual(['renewed']);
     });
 
+    it('tells a sign-in from a renewal', () => {
+      const signIns: boolean[] = [];
+      renderHook(() =>
+        useLoginRenewal({
+          listen: true,
+          runTimer: false,
+          onRenewed: (isSignIn) => signIns.push(isSignIn),
+        })
+      );
+      localStorage.setItem('refreshToken', 'r2');
+      storageEvent({ oldValue: 'r1', newValue: 'r2' });
+      storageEvent({ oldValue: null, newValue: 'r2' });
+      storageEvent({ oldValue: 'r1', newValue: null });
+      storageEvent({ key: null });
+      dispatch(LOGIN_RENEWED_EVENT);
+      expect(signIns).toEqual([false, true, false, false, false]);
+    });
+
     it('reports both when a new login replaced the removed one', () => {
       listen();
       localStorage.setItem('refreshToken', 'r2');

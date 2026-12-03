@@ -25,12 +25,15 @@ export default function StandaloneLoginRenewal() {
   const endPending = useRef(false);
   const retryTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
+  // When the page is left, nothing may act for it later. The old data must
+  // still go.
   useEffect(
     () => () => {
       lastChange.current += 1;
       clearTimeout(retryTimer.current);
+      if (endPending.current) apolloClient.clearStore().catch(() => {});
     },
-    []
+    [apolloClient]
   );
 
   const isDeviceApproved = async (): Promise<boolean> => {
@@ -83,12 +86,13 @@ export default function StandaloneLoginRenewal() {
     if (loginUrl) router.push(loginUrl);
   };
 
-  const handleRenewed = async () => {
+  const handleRenewed = async (isSignIn: boolean) => {
     // A normal renewal changes nothing on the page.
-    if (!endPending.current) return;
+    if (!endPending.current && !isSignIn) return;
 
-    // Someone signed in again while we asked about the device. Stay here.
+    // Someone signed in elsewhere, maybe while we asked about the device. Stay here.
     lastChange.current += 1;
+    clearTimeout(retryTimer.current);
     endPending.current = false;
     await reloadData();
   };
