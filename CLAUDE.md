@@ -239,9 +239,10 @@ gets new tokens. Calls made at the same time share one request.
   (`leavePage` in `AuthContext`). With no login stored, it opens the login page,
   which leads back. Never swap people inside an open page: `ProjectProvider`
   creates a project when it sees a list without the active group's projects.
-- A normal renewal never loads a page, the login page never reloads, and
-  standalone pages only load their data again (`StandaloneLoginRenewal`). A
-  reload needs a new event or a fresh server answer, or it could repeat forever.
+- A normal renewal never loads a page. The login page never reloads. Standalone
+  pages (`StandaloneLoginRenewal`) never reload: they load their data again, or
+  open the login page when the login ended and no device is approved. A reload
+  needs a new event or a fresh server answer, or it could repeat forever.
 - Whose login is stored: read it from the access token (`getTokenOwner`).
 - A page that cannot show the user of a stored login stays hidden until the
   server answers, so that the reload loses no edits.
