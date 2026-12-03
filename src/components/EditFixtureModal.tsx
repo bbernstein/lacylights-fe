@@ -199,11 +199,9 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
   };
 
   const listedFootprint = footprintFor(selectedModelData);
-  // If the model list is gone, the listed footprint can be smaller than what
-  // will be saved, so also allow for the size seen when the user picked.
-  const footprint = selectedModelData
-    ? listedFootprint
-    : Math.max(listedFootprint, footprintFor(pickedModelData));
+  // If the model list is gone, use the size seen when the user picked: the
+  // listed footprint can be smaller or larger than what will be saved.
+  const footprint = footprintFor(selectedModelData ?? pickedModelData);
 
   // Auto-select next available channel when toggled
   useEffect(() => {
@@ -268,10 +266,11 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
     // check them: a rename must still work on a rig that already overlaps.
     const addressChanged = universeNum !== fixture.universe || startChannelNum !== fixture.startChannel;
     if (addressChanged || definitionChanged || modeChanged) {
-      // Both sizes are the same unless the model list is gone. Then the listed
-      // one goes first, so a clash it already finds is reported as before.
+      // Both sizes are the same unless the model list is gone. Then a smaller
+      // listed size goes first, so a clash it already finds is reported as
+      // before. It can't block a save that fits: those channels are needed too.
       const channelError =
-        findChannelError(universeNum, startChannelNum, listedFootprint) ??
+        findChannelError(universeNum, startChannelNum, Math.min(listedFootprint, footprint)) ??
         findChannelError(universeNum, startChannelNum, footprint);
       if (channelError) {
         setError(channelError);
@@ -285,10 +284,12 @@ export default function EditFixtureModal({ isOpen, onClose, fixture, onFixtureUp
         input: {
           name,
           description: description || null,
-          definitionId: selectedDefinitionId,
-          // The backend rebuilds the fixture's channels whenever modeId is
-          // present (null clears the mode), so leave it out if unchanged.
-          ...(definitionChanged || modeChanged ? { modeId: selectedModeId || null } : {}),
+          // Leave both out if unchanged. This page may be out of date, and an
+          // old definitionId would switch the model back. The backend rebuilds
+          // the channels whenever modeId is present (null clears the mode).
+          ...(definitionChanged || modeChanged
+            ? { definitionId: selectedDefinitionId, modeId: selectedModeId || null }
+            : {}),
           universe: universeNum,
           startChannel: startChannelNum,
         },

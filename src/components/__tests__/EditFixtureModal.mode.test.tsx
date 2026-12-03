@@ -124,7 +124,6 @@ describe('EditFixtureModal mode', () => {
       expect(input).toStrictEqual({
         name: 'Par 1 renamed',
         description: null,
-        definitionId: 'def-1',
         universe: 1,
         startChannel: 1,
       });
@@ -149,6 +148,42 @@ describe('EditFixtureModal mode', () => {
       expect(modeSelect()).toHaveValue('');
       rename();
       expect(save()).not.toHaveProperty('modeId');
+    });
+  });
+
+  // If the model was changed elsewhere, this page may not know yet. Sending the
+  // old model would switch it back.
+  describe('keeping the current model', () => {
+    it('moving the fixture does not send the model or the mode', () => {
+      renderModal();
+      fireEvent.change(screen.getByLabelText('Start Channel'), { target: { value: '40' } });
+      const input = save();
+      expect(input.startChannel).toBe(40);
+      expect(input).not.toHaveProperty('definitionId');
+      expect(input).not.toHaveProperty('modeId');
+    });
+
+    it('saving before the models load does not send the model', () => {
+      mockModels = [];
+      renderModal();
+      rename();
+      expect(save()).not.toHaveProperty('definitionId');
+    });
+
+    it('picking another mode sends the model that mode belongs to', () => {
+      renderModal();
+      pickMode('mode-20');
+      const input = save();
+      expect(input.definitionId).toBe('def-1');
+      expect(input.modeId).toBe('mode-20');
+    });
+
+    it('clearing the mode sends the model too', () => {
+      renderModal();
+      pickMode('');
+      const input = save();
+      expect(input.definitionId).toBe('def-1');
+      expect(input.modeId).toBeNull();
     });
   });
 
@@ -199,7 +234,7 @@ describe('EditFixtureModal mode', () => {
       pickModel('Multi', 'Multi Mode Par');
       expect(modeSelect()).toHaveValue('mode-8');
       const input = save();
-      expect(input.definitionId).toBe('def-1');
+      expect(input).not.toHaveProperty('definitionId');
       expect(input).not.toHaveProperty('modeId');
     });
 

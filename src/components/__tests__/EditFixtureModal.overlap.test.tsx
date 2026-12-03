@@ -112,6 +112,11 @@ const renderModal = ({
       mockModels = [];
       rerender(modal());
     },
+    // The model list reloads while the fixture is being edited.
+    reloadModels: (models: FixtureModelOption[]) => {
+      mockModels = models;
+      rerender(modal());
+    },
   };
 };
 
@@ -236,6 +241,17 @@ describe('EditFixtureModal channel checks', () => {
     });
   });
 
+  describe('when the model list reloads after a pick', () => {
+    it("the picked mode's new size is checked, not the size when it was picked", () => {
+      const { reloadModels } = renderModal({ fixture: makeFixture({ startChannel: 10 }) });
+      pickMode('mode-20');
+      const models = makeModels();
+      models[0].modes[1].channelCount = 11;
+      reloadModels(models);
+      expect(expectSaved().modeId).toBe('mode-20');
+    });
+  });
+
   describe('when the model list empties after a pick', () => {
     it("a picked mode falls back to the fixture's own channel count", () => {
       const { emptyModels } = renderModal({ fixture: makeFixture({ startChannel: 14 }) });
@@ -306,6 +322,42 @@ describe('EditFixtureModal channel checks', () => {
       emptyModels();
       fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
       expect(screen.getByLabelText('Start Channel')).toHaveValue('19');
+    });
+
+    // In the tests below, the picked mode is smaller than the current one.
+    const renderLongFixture = (overrides: Parameters<typeof renderModal>[0] = {}) =>
+      renderModal({ fixture: makeFixture({ modeName: '20-channel', channelCount: 20, startChannel: 10 }), ...overrides });
+
+    it('a smaller mode that fits before the next fixture is saved', () => {
+      const { emptyModels } = renderLongFixture();
+      pickMode('mode-8');
+      emptyModels();
+      expect(expectSaved().modeId).toBe('mode-8');
+    });
+
+    it('a smaller mode that fits under channel 512 is saved', () => {
+      const { emptyModels } = renderLongFixture({
+        fixture: makeFixture({ modeName: '20-channel', channelCount: 20, startChannel: 505 }),
+      });
+      pickMode('mode-8');
+      emptyModels();
+      expect(expectSaved().modeId).toBe('mode-8');
+    });
+
+    it('a smaller mode that still overlaps is blocked at its own size', () => {
+      const { emptyModels } = renderLongFixture();
+      setStart(14);
+      pickMode('mode-8');
+      emptyModels();
+      expectBlocked(overlapMessage('14-21'));
+    });
+
+    it('Auto finds room for a smaller picked mode', () => {
+      const { emptyModels } = renderLongFixture({ neighbours: [makeNeighbour({ startChannel: 11 })] });
+      pickMode('mode-8');
+      emptyModels();
+      fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
+      expect(screen.getByLabelText('Start Channel')).toHaveValue('1');
     });
   });
 
