@@ -235,20 +235,18 @@ gets new tokens. Calls made at the same time share one request.
   for `login`, `register`, `refreshToken`, subscriptions or network errors.
 - Trouble with the network or the server keeps the login and tries again later.
   A renewal clears it only for the server answers listed in `ENDED_MESSAGES`.
-- When a login ends, an approved device takes over, or else the login page
-  opens. Either way the old user's cached data is removed: `clearStore()` before
-  the login page, `resetStore()` when a device or a new login takes over. A
-  standalone page also sets the device cookie for any approved device. If that
-  reload hits network trouble, it is tried again.
-- Load the new data before you show the new user or device (`AuthContext`).
-  `ProjectProvider` creates a project when the list has none of the active group,
-  so it must never see somebody else's list.
+- Main app: when the person changes, the whole page is loaded again
+  (`leavePage` in `AuthContext`). With no login stored, it opens the login page,
+  which leads back. Never swap people inside an open page: `ProjectProvider`
+  creates a project when it sees a list without the active group's projects.
+- A normal renewal never loads a page, the login page never reloads, and
+  standalone pages only load their data again (`StandaloneLoginRenewal`). A
+  reload needs a new event or a fresh server answer, or it could repeat forever.
+- Whose login is stored: read it from the access token (`getTokenOwner`).
+- A page that cannot show the user of a stored login stays hidden until the
+  server answers, so that the reload loses no edits.
 - Other tabs notice through the browser's `storage` event (`useLoginRenewal`). A
-  removed login counts as ended, so signing out in one tab signs out the others.
-  New tokens load the user in a tab that has none. A sign-in elsewhere reloads a
-  standalone page that had no login. A normal renewal changes nothing in a tab
-  that has a user. If sign-outs and sign-ins follow each other quickly, in any
-  tab, the latest one wins.
+  removed login counts as ended.
 - The due time uses the token's own lifetime (`exp - iat`). Never compare `exp`
   with the browser clock: a device clock can be wrong.
 - A new layout without `AuthProvider` must mount `StandaloneLoginRenewal`, as
