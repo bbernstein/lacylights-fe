@@ -214,6 +214,32 @@ render(
 - Fade time editing
 - Playback controls
 
+### Login renewal
+Keeps signed-in sessions active. `renewLogin()` in `src/lib/auth-renewal.ts`
+gets new tokens. Calls made at the same time share one request.
+
+- It is called in three ways:
+  1. Early: the timer (`startRenewalTimer`, through `useLoginRenewal`) renews at
+     two thirds of the token lifetime. Page load in `AuthContext` uses the same
+     function.
+  2. On demand: `authRenewalLink` (`src/lib/auth-renewal-link.ts`) renews when a
+     request gets "not authenticated", then sends that request once more. It
+     must stay before `authLink`, so the second request has the new token.
+  3. Before a WebSocket connects: `connectionParams` in
+     `src/lib/apollo-client.ts`. It must never reject, because graphql-ws would
+     then stop reconnecting.
+- Retry rule: a query is sent again if any part was refused (queries change
+  nothing). A mutation is sent again only if EVERY root field has its own
+  "not authenticated" error (path length 1) and there is no other error. If any
+  root field returned a result, it is not sent again. Only one retry, and never
+  for `login`, `register`, `refreshToken`, subscriptions or network errors.
+- Trouble with the network or the server keeps the login and tries again later.
+  A renewal clears it only for the server answers listed in `ENDED_MESSAGES`.
+- The due time uses the token's own lifetime (`exp - iat`). Never compare `exp`
+  with the browser clock: a device clock can be wrong.
+- A new layout without `AuthProvider` must mount `StandaloneLoginRenewal`, as
+  `src/app/(standalone)/layout.tsx` does.
+
 ### Import/Export
 - Page: `/import-export` (`src/app/(main)/import-export/page.tsx` wraps
   `src/components/import-export/ImportExportPage.tsx` in a Suspense boundary
