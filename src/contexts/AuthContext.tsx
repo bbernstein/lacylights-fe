@@ -10,7 +10,6 @@ import React, {
   useRef,
 } from 'react';
 import { useLazyQuery, useMutation, useApolloClient } from '@apollo/client';
-import { useRouter } from 'next/navigation';
 import {
   GET_ME,
   GET_AUTH_ENABLED,
@@ -29,20 +28,26 @@ import type {
 } from '@/types/auth';
 import { UserRole } from '@/types';
 import { loginUrlForCurrentPage, useLoginRenewal } from '@/hooks/useLoginRenewal';
-import { renewLogin, setServerAuthOff } from '@/lib/auth-renewal';
+import { isServerAuthOff, renewLogin, setServerAuthOff } from '@/lib/auth-renewal';
 import {
   ACCESS_TOKEN_KEY,
   clearDeviceAuthCookie,
   clearTokens,
+  getAccessToken,
   getRefreshToken,
+  getTokenOwner,
   setDeviceAuthCookie,
   setSessionCookie,
   storeTokens,
 } from '@/lib/auth-storage';
 import { getOrCreateDeviceId } from '@/lib/device';
+import { openPage, reloadPage } from '@/lib/page-load';
 
 // Cookie name
 const AUTH_ENABLED_COOKIE = 'lacylights_auth_enabled';
+
+/** How often a page that waits for the server asks again. */
+const WAITING_CHECK_MS = 5_000;
 
 /**
  * Authentication context for managing user sessions.
@@ -140,14 +145,6 @@ interface AuthProviderProps {
 export function AuthProvider({ children }: AuthProviderProps) {
   const apolloClient = useApolloClient();
 
-  // The router may be a new object on each render. In a ref, it cannot make
-  // page load run again.
-  const router = useRouter();
-  const routerRef = useRef(router);
-  useEffect(() => {
-    routerRef.current = router;
-  });
-
   // Core state
   const [user, setUser] = useState<AuthUser | null>(null);
   const [isAuthEnabled, setIsAuthEnabled] = useState(false);
@@ -156,26 +153,12 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [isDeviceAuth, setIsDeviceAuth] = useState(false);
   const [deviceName, setDeviceName] = useState<string | null>(null);
 
-  /** Whether the page has a signed-in user, for code that runs after a wait. */
-  const hasSignedInUser = useRef(false);
-  useEffect(() => {
-    hasSignedInUser.current = user !== null && !isDeviceAuth;
-  }, [user, isDeviceAuth]);
+  /** Whether this page is about to be replaced by a full page load. */
+  const [isLeaving, setIsLeaving] = useState(false);
+  const isLeavingNow = useRef(false);
 
-  /** Whether page load got no answer to whether auth is enabled. */
-  const authCheckFailed = useRef(false);
-
-  /** Whether the login ended during page load, here or in another tab. */
-  const endedDuringLoad = useRef(false);
-
-  /** Whether new tokens were stored during page load, here or in another tab. */
-  const renewedDuringLoad = useRef(false);
-
-  /** Counts changes of the login after page load. Only the latest one may act. */
-  const lastLoginChange = useRef(0);
-
-  /** Whether the cache may still hold data of a user whose login ended. */
-  const hasOldData = useRef(false);
+  /** The signed-in user on this page. A device user does not count. */
+  const signedInUserId = user && !isDeviceAuth ? user.id : null;
 
   // GraphQL queries and mutations
   const [checkAuthEnabled] = useLazyQuery(GET_AUTH_ENABLED, {
@@ -194,13 +177,9 @@ export function AuthProvider({ children }: AuthProviderProps) {
   /**
    * Attempt device-based authentication fallback.
    * Queries the backend to check if this device is authorized and has a default user.
-   * Returns true if device auth succeeded. An answer is ignored if `isCurrent`
-   * says that it came too late. `loadData` runs before the device user is shown.
+   * Returns true if device auth succeeded.
    */
-  const tryDeviceAuth = useCallback(async (
-    isCurrent: () => boolean = () => true,
-    loadData?: () => Promise<void>
-  ): Promise<boolean> => {
+  const tryDeviceAuth = useCallback(async (): Promise<boolean> => {
     try {
       const fingerprint = getOrCreateDeviceId();
       if (!fingerprint) return false;
@@ -214,8 +193,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       const deviceAuth = data?.checkDeviceAuthorization as DeviceAuthStatus | undefined;
       if (deviceAuth?.isAuthorized && deviceAuth.defaultUser) {
         const deviceUser = buildDeviceAuthUser(deviceAuth);
-        if (deviceUser && isCurrent()) await loadData?.();
-        if (deviceUser && isCurrent()) {
+        if (deviceUser) {
           setUser(deviceUser);
           setIsDeviceAuth(true);
           setDeviceName(deviceAuth.device?.name ?? null);
@@ -226,7 +204,6 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } catch {
       // Device auth check failed - silently continue
     }
-    if (!isCurrent()) return false;
     // Device auth did not succeed — clear any stale cookie/state
     clearDeviceAuthCookie();
     setIsDeviceAuth(false);
@@ -235,64 +212,16 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, [apolloClient]);
 
   /**
-   * Notes that the login changes now, so that everything that still works on an
-   * earlier change stops. Returns whether this change is still the latest one.
-   */
-  const startLoginChange = useCallback(() => {
-    const thisChange = ++lastLoginChange.current;
-    return () => lastLoginChange.current === thisChange;
-  }, []);
-
-  /**
    * Loads the signed-in user. Returns null if there is none or the request failed.
    */
   const loadUser = useCallback(async (): Promise<AuthUser | null> => {
     try {
-      // After an error, `data` can still be the answer to an earlier request.
-      const { data, error } = await fetchMe();
-      return error ? null : data?.me ?? null;
+      const { data } = await fetchMe();
+      return data?.me ?? null;
     } catch {
       return null;
     }
   }, [fetchMe]);
-
-  /**
-   * Shows the login page, unless it is already shown.
-   */
-  const goToLoginPage = useCallback(() => {
-    const loginUrl = loginUrlForCurrentPage();
-    if (loginUrl) routerRef.current.push(loginUrl);
-  }, []);
-
-  /**
-   * Removes the cached data of the user whose login ended.
-   */
-  const removeOldData = useCallback(async () => {
-    hasOldData.current = false;
-    try {
-      await apolloClient.clearStore();
-    } catch {
-      // Ignore errors - the data is removed first
-    }
-  }, [apolloClient]);
-
-  // When the page is left, nothing may act for it later. The old data must
-  // still go.
-  useEffect(
-    () => () => {
-      startLoginChange();
-      if (hasOldData.current) void removeOldData();
-    },
-    [startLoginChange, removeOldData]
-  );
-
-  /**
-   * Notes that the server has auth on, even if the check at page load failed.
-   */
-  const noteAuthOn = useCallback(() => {
-    setIsAuthEnabled(true);
-    setAuthEnabledCookie(true);
-  }, []);
 
   /**
    * Initialize auth state on mount.
@@ -308,8 +237,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
         const { data: authEnabledData } = await checkAuthEnabled();
         const authEnabled: boolean = authEnabledData?.authEnabled ?? false;
         // A failed check says nothing about the server
-        authCheckFailed.current = typeof authEnabledData?.authEnabled !== 'boolean';
-        if (!authCheckFailed.current) setServerAuthOff(!authEnabled);
+        if (typeof authEnabledData?.authEnabled === 'boolean') setServerAuthOff(!authEnabled);
         setIsAuthEnabled(authEnabled);
         setAuthEnabledCookie(authEnabled);
 
@@ -333,23 +261,23 @@ export function AuthProvider({ children }: AuthProviderProps) {
           }
         }
 
-        if (signedInUser && !endedDuringLoad.current) {
+        if (signedInUser) {
           setUser(signedInUser);
           // Ensure session cookie is set (may have expired between sessions)
           setSessionCookie();
-        } else {
-          // If JWT auth didn't succeed, try device auth as fallback
+        } else if (!getRefreshToken()) {
+          // If JWT auth didn't succeed, try device auth as fallback. Not while
+          // a login is stored: requests would still be sent with that login.
           const deviceAuthSucceeded = await tryDeviceAuth();
-          if (endedDuringLoad.current) {
-            await removeOldData();
-            // If someone signed in meanwhile, their user is loaded after page load
-            if (!deviceAuthSucceeded && !getRefreshToken()) goToLoginPage();
+          // The login page is not loaded again for a sign-in on another tab
+          if (!deviceAuthSucceeded && getRefreshToken()) {
+            setUser(await loadUser());
+            setSessionCookie();
           }
         }
       } catch (error) {
         // If we can't check auth status, assume it's disabled
         console.error('Failed to initialize auth:', error);
-        authCheckFailed.current = true;
         setIsAuthEnabled(false);
         clearAuthEnabledCookie();
       }
@@ -359,100 +287,86 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
 
     initialize();
-  }, [checkAuthEnabled, loadUser, tryDeviceAuth, removeOldData, goToLoginPage]);
+  }, [checkAuthEnabled, loadUser, tryDeviceAuth]);
 
   /**
-   * The login is over: use the device login if there is one, else show the
-   * login page. A new login that arrives meanwhile wins.
+   * Leaves this page with a full page load, because the person changed. Page
+   * load then decides what to show. The login page never leaves.
    */
-  const handleLoginEnded = useCallback(async () => {
-    const isLatest = startLoginChange();
+  const leavePage = useCallback(() => {
+    const loginUrl = loginUrlForCurrentPage();
+    if (!loginUrl || isLeavingNow.current) return;
 
-    // At once: new tokens may arrive before the next render
-    hasSignedInUser.current = false;
-    hasOldData.current = true;
-    setUser(null);
-    noteAuthOn();
-
-    const deviceAuthSucceeded = await tryDeviceAuth(isLatest, async () => {
-      try {
-        // Do not keep showing data that only the old user could see
-        await apolloClient.resetStore();
-      } catch {
-        // Ignore errors - each component shows its own
-      }
-    });
-    if (!isLatest()) return;
-
-    if (deviceAuthSucceeded) {
-      hasOldData.current = false;
-      return;
-    }
-    await removeOldData();
-    goToLoginPage();
-  }, [startLoginChange, tryDeviceAuth, removeOldData, noteAuthOn, goToLoginPage, apolloClient]);
+    isLeavingNow.current = true;
+    setIsLeaving(true);
+    if (getRefreshToken()) reloadPage();
+    else openPage(loginUrl);
+  }, []);
 
   /**
-   * The login was renewed. If the page has no signed-in user, load the user
-   * now. Examples: the network was down while the page loaded, or someone
-   * signed in on another tab.
+   * Leaves this page if the stored login belongs to somebody else than the
+   * person on it.
    */
-  const handleLoginRenewed = useCallback(async () => {
-    if (hasSignedInUser.current) return;
-
-    const isLatest = startLoginChange();
-    const renewedUser = await loadUser();
-    if (!isLatest()) return;
-
-    const removeFirst = hasOldData.current;
-    if (!renewedUser && !removeFirst) return;
-    if (renewedUser) {
-      setUser(null); // a device user, until the new user's data is here
-      noteAuthOn();
+  const checkPerson = useCallback((isSignIn = false) => {
+    if (!getRefreshToken()) {
+      if (!isDeviceAuth) leavePage();
+    } else if (!signedInUserId) {
+      if (isSignIn) leavePage();
+    } else {
+      // A token that cannot be read says nothing about its owner
+      const owner = getTokenOwner(getAccessToken() ?? '');
+      if (owner && owner !== signedInUserId) leavePage();
     }
-    try {
-      await (removeFirst ? apolloClient.resetStore() : apolloClient.reFetchObservableQueries());
-    } catch {
-      // Ignore errors - each component shows its own
-    }
-    if (!isLatest()) return;
+  }, [isDeviceAuth, signedInUserId, leavePage]);
 
-    hasOldData.current = false;
-    if (renewedUser) {
-      setUser(renewedUser);
-      setIsDeviceAuth(false);
-      setDeviceName(null);
-      clearDeviceAuthCookie();
-    }
-  }, [startLoginChange, loadUser, noteAuthOn, apolloClient]);
-
-  // During page load, only note what happened. Page load then acts on it.
-  const noteEndedDuringLoad = useCallback(() => {
-    endedDuringLoad.current = true;
-  }, []);
-  const noteRenewedDuringLoad = useCallback(() => {
-    renewedDuringLoad.current = true;
-  }, []);
-
-  // Not limited to isAuthEnabled: it is also false when the check at page load
-  // failed, and then the timer is what brings the user back.
   useLoginRenewal({
     listen: true,
+    // Not limited to isAuthEnabled: it is also false after a failed check
     runTimer: isInitialized,
-    onEnded: isInitialized ? handleLoginEnded : noteEndedDuringLoad,
-    onRenewed: isInitialized ? handleLoginRenewed : noteRenewedDuringLoad,
+    onEnded: checkPerson,
+    onRenewed: checkPerson,
   });
 
-  // After a failed check the token may still be fresh, so no renewal is due.
-  // Try one anyway: it brings the user back, or makes the timer keep trying.
+  // The login may have changed hands while the page loaded
   useEffect(() => {
-    if (isInitialized && authCheckFailed.current) void renewLogin();
-  }, [isInitialized]);
+    if (signedInUserId && getRefreshToken()) checkPerson();
+  }, [signedInUserId, checkPerson]);
 
-  // Loads the user if page load ended without one, although there are new tokens.
+  // There is a login, but page load could not show its user, for example
+  // because the network was down. The page stays hidden until the server
+  // answers, so there are no edits that the next page load could lose.
+  const waitingLoginUrl =
+    isInitialized && !user && getRefreshToken() && !isServerAuthOff()
+      ? loginUrlForCurrentPage()
+      : null;
+  const isWaiting = waitingLoginUrl !== null;
+
   useEffect(() => {
-    if (isInitialized && renewedDuringLoad.current) void handleLoginRenewed();
-  }, [isInitialized, handleLoginRenewed]);
+    if (!isWaiting) return;
+
+    let stopped = false;
+    let isAsking = false;
+    const askAgain = async () => {
+      if (isAsking) return;
+      isAsking = true;
+      try {
+        const fetchPolicy = 'network-only';
+        const { data: auth } = await apolloClient.query({ query: GET_AUTH_ENABLED, fetchPolicy });
+        const isAnswered =
+          auth.authEnabled === false ||
+          (await apolloClient.query({ query: GET_ME, fetchPolicy })).data.me;
+        if (!stopped && isAnswered) leavePage();
+      } catch {
+        // Ask again next time
+      }
+      isAsking = false;
+    };
+    const timer = setInterval(askAgain, WAITING_CHECK_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [isWaiting, apolloClient, leavePage]);
 
   /**
    * Login with email and password.
@@ -463,8 +377,6 @@ export function AuthProvider({ children }: AuthProviderProps) {
     });
 
     if (data?.login) {
-      startLoginChange();
-      hasOldData.current = false; // resetStore() below removes it
       storeTokens(data.login.accessToken, data.login.refreshToken);
       // Clear device auth state — we're upgrading to JWT
       setIsDeviceAuth(false);
@@ -480,7 +392,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } else {
       throw new Error('Login failed');
     }
-  }, [loginMutation, fetchMe, apolloClient, startLoginChange]);
+  }, [loginMutation, fetchMe, apolloClient]);
 
   /**
    * Logout current session.
@@ -492,8 +404,6 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // Ignore errors - we're logging out anyway
     }
 
-    const isLatest = startLoginChange();
-    hasOldData.current = false; // resetStore() below removes it
     clearTokens();
     setUser(null);
     setIsDeviceAuth(false);
@@ -503,8 +413,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
     await apolloClient.resetStore();
 
     // Try device auth fallback — approved devices stay authenticated
-    await tryDeviceAuth(isLatest);
-  }, [logoutMutation, apolloClient, tryDeviceAuth, startLoginChange]);
+    await tryDeviceAuth();
+  }, [logoutMutation, apolloClient, tryDeviceAuth]);
 
   /**
    * Logout all sessions for current user.
@@ -516,8 +426,6 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // Ignore errors - we're logging out anyway
     }
 
-    const isLatest = startLoginChange();
-    hasOldData.current = false; // resetStore() below removes it
     clearTokens();
     setUser(null);
     setIsDeviceAuth(false);
@@ -527,8 +435,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
     await apolloClient.resetStore();
 
     // Try device auth fallback — approved devices stay authenticated
-    await tryDeviceAuth(isLatest);
-  }, [logoutAllMutation, apolloClient, tryDeviceAuth, startLoginChange]);
+    await tryDeviceAuth();
+  }, [logoutAllMutation, apolloClient, tryDeviceAuth]);
 
   /**
    * Refresh the current session.
@@ -558,8 +466,6 @@ export function AuthProvider({ children }: AuthProviderProps) {
     });
 
     if (data?.register) {
-      startLoginChange();
-      hasOldData.current = false; // resetStore() below removes it
       storeTokens(data.register.accessToken, data.register.refreshToken);
       // Fetch full user profile after storing tokens
       const { data: meData } = await fetchMe();
@@ -571,7 +477,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } else {
       throw new Error('Registration failed');
     }
-  }, [registerMutation, fetchMe, apolloClient, startLoginChange]);
+  }, [registerMutation, fetchMe, apolloClient]);
 
   /**
    * Check if user has a specific permission.
@@ -629,14 +535,24 @@ export function AuthProvider({ children }: AuthProviderProps) {
   ]);
 
   // Don't render children until we've initialized
-  // This prevents flash of unauthenticated content
-  if (!isInitialized) {
+  // This prevents flash of unauthenticated content.
+  // When leaving, the old person's data must not stay on screen.
+  if (!isInitialized || isLeaving) {
     return null;
   }
 
   return (
     <AuthContext.Provider value={value}>
-      {children}
+      {waitingLoginUrl && (
+        <p className="p-8 text-center text-gray-700 dark:text-gray-300">
+          The server did not confirm your login. Trying again&hellip;{' '}
+          <a href={waitingLoginUrl} className="underline">
+            Sign in again
+          </a>
+        </p>
+      )}
+      {/* Without an answer about auth, ProjectProvider could create a project */}
+      {isWaiting ? isAuthEnabled && <div hidden>{children}</div> : children}
     </AuthContext.Provider>
   );
 }

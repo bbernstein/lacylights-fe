@@ -5,6 +5,7 @@ import {
   clearTokens,
   getAccessToken,
   getRefreshToken,
+  getTokenOwner,
   getTokenReceivedAt,
   storeTokens,
 } from '../auth-storage';
@@ -92,5 +93,28 @@ describe('auth-storage', () => {
     expect(getRefreshToken()).toBeNull();
     expect(getTokenReceivedAt()).toBeNull();
     expect(() => clearTokens()).not.toThrow();
+  });
+
+  describe('getTokenOwner', () => {
+    const tokenWith = (payload: unknown) =>
+      `h.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.s`;
+
+    it('reads the user ID', () => {
+      expect(getTokenOwner(tokenWith({ uid: 'user-1', iat: 1, exp: 901 }))).toBe('user-1');
+    });
+
+    it('reads a token with base64url letters', () => {
+      const token = tokenWith({ uid: 'user->>>???' });
+
+      expect(token).toMatch(/[-_]/);
+      expect(getTokenOwner(token)).toBe('user->>>???');
+    });
+
+    it.each(['', 'x', 'a.b.c', 'h..s', tokenWith({ iat: 1, exp: 901 }), tokenWith(null)])(
+      'returns null if there is no owner to read: %s',
+      (token) => {
+        expect(getTokenOwner(token)).toBeNull();
+      }
+    );
   });
 });

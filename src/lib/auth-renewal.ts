@@ -12,6 +12,7 @@ import {
   getAccessToken,
   getRefreshToken,
   getTokenReceivedAt,
+  readTokenPayload,
   storeTokens,
 } from '@/lib/auth-storage';
 import { ensureRuntimeConfig, getGraphQLUrl } from '@/lib/runtime-config';
@@ -76,9 +77,7 @@ export function isServerAuthOff(): boolean {
  */
 function getLifetimeMs(accessToken: string): number {
   try {
-    const base64 = accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
-    const { iat, exp } = JSON.parse(atob(padded));
+    const { iat, exp } = readTokenPayload(accessToken);
     const lifetimeMs = (exp - iat) * 1000;
     return Number.isFinite(lifetimeMs) && lifetimeMs > 0 ? lifetimeMs : DEFAULT_LIFETIME_MS;
   } catch {

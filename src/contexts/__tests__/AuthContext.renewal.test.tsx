@@ -9,35 +9,31 @@ import {
   resetAuthRenewalForTests,
 } from '@/lib/auth-renewal';
 import { clearTokens, storeTokens } from '@/lib/auth-storage';
+import { openPage, reloadPage } from '@/lib/page-load';
 import { UserRole } from '@/types';
 import { AuthProvider, useAuth } from '../AuthContext';
+
+// What one page does. AuthContext.reload.test.tsx has tests across page loads.
 
 jest.mock('@/lib/device', () => ({
   ...jest.requireActual('@/lib/device'),
   getOrCreateDeviceId: () => 'test-device-fingerprint',
 }));
-
-// A new router object on each render, with one stable push. After 100 renders
-// the object stays the same, so that an endless page load fails the test
-// instead of running out of memory.
-const mockPush = jest.fn();
-const mockLastRouter = { push: mockPush };
-let mockRenders = 0;
-jest.mock('next/navigation', () => ({
-  useRouter: () => {
-    mockRenders += 1;
-    return mockRenders > 100 ? mockLastRouter : { push: mockPush };
-  },
-}));
+jest.mock('@/lib/page-load', () => ({ reloadPage: jest.fn(), openPage: jest.fn() }));
 
 const NOW = new Date('2026-12-02T12:00:00Z').getTime();
 const MINUTE = 60 * 1000;
 const LOGIN_URL = '/login?redirect=%2Flooks%2F%3Fa%3D1';
+/** How often a waiting page asks the server. */
+const WAITING_CHECK_MS = 5_000;
 
-const base64url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-/** An access token that lives 15 minutes. */
-const FRESH_TOKEN =
-  `${base64url({ alg: 'HS256' })}.${base64url({ iat: NOW / 1000, exp: NOW / 1000 + 900 })}.sig`;
+/** A token that lives 15 minutes. */
+const tokenOf = (uid: string) => {
+  const payload = { uid, iat: NOW / 1000, exp: NOW / 1000 + 900 };
+  return `h.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.s`;
+};
+const FRESH_TOKEN = tokenOf('user-1');
+const OTHER_TOKEN = tokenOf('user-2');
 
 const user = {
   __typename: 'AuthUser',
@@ -55,6 +51,14 @@ const user = {
   groups: [],
   permissions: [],
 };
+const otherUser = { ...user, id: 'user-2', email: 'other@example.com' };
+
+const deviceUser = {
+  __typename: 'User',
+  id: 'device-user-1',
+  email: 'device@example.com',
+  name: 'Device User',
+};
 
 const approvedDevice = {
   __typename: 'DeviceAuthStatus',
@@ -71,22 +75,10 @@ const approvedDevice = {
     lastIPAddress: null,
     createdAt: '2026-01-01T00:00:00Z',
     updatedAt: '2026-01-01T00:00:00Z',
-    defaultUser: {
-      __typename: 'User',
-      id: 'device-user-1',
-      email: 'device@example.com',
-      name: 'Device User',
-    },
+    defaultUser: deviceUser,
     groups: [],
   },
-  defaultUser: {
-    __typename: 'User',
-    id: 'device-user-1',
-    email: 'device@example.com',
-    name: 'Device User',
-    role: UserRole.USER,
-    createdAt: '2026-01-01T00:00:00Z',
-  },
+  defaultUser: { ...deviceUser, role: UserRole.USER, createdAt: '2026-01-01T00:00:00Z' },
 };
 
 const unknownDevice = {
@@ -97,12 +89,21 @@ const unknownDevice = {
   defaultUser: null,
 };
 
+const signInPayload = {
+  __typename: 'AuthPayload',
+  user: { ...otherUser, __typename: 'User' },
+  accessToken: OTHER_TOKEN,
+  refreshToken: 'r9',
+  expiresAt: '2026-12-02T12:15:00Z',
+};
+
 const offline = () => { throw new Error('offline'); };
 
 // The server's answers. A test makes one throw to take the network down.
 const authEnabled = jest.fn<boolean, []>();
 const me = jest.fn<typeof user | null, []>();
 const deviceStatus = jest.fn<typeof approvedDevice | typeof unknownDevice, []>();
+const logout = jest.fn<boolean, []>();
 /** Answers renewal requests, which do not go through Apollo. */
 const refreshFetch = jest.fn<unknown, []>();
 
@@ -112,16 +113,8 @@ const answers: Record<string, () => Record<string, unknown>> = {
   CheckDeviceAuthorization: () => ({ checkDeviceAuthorization: deviceStatus() }),
   Login: () => ({ login: signInPayload }),
   Register: () => ({ register: signInPayload }),
-  Logout: () => ({ logout: true }),
-  LogoutAll: () => ({ logoutAll: true }),
-};
-
-const signInPayload = {
-  __typename: 'AuthPayload',
-  user: { ...user, __typename: 'User' },
-  accessToken: FRESH_TOKEN,
-  refreshToken: 'r9',
-  expiresAt: '2026-12-02T12:15:00Z',
+  Logout: () => ({ logout: logout() }),
+  LogoutAll: () => ({ logoutAll: logout() }),
 };
 
 /** Answers that wait until the test lets them go, by request name. */
@@ -154,35 +147,84 @@ const serverLink = new ApolloLink(
 
 const renewed = { data: { refreshToken: { accessToken: 'a2', refreshToken: 'r2' } } };
 const refused = (message: string) => ({ data: null, errors: [{ message }] });
-
-/** `me` is answered just after a renewal started elsewhere ended the login. */
-const endedElsewhere = () => {
-  clearTokens();
-  window.dispatchEvent(new CustomEvent(LOGIN_ENDED_EVENT));
-  return null;
-};
+/** `me` is refused until the login was renewed. */
+const meOnceRenewed = () => (localStorage.getItem('token') === 'a2' ? user : null);
 
 /** What the browser sends to this tab after another tab changed the login. */
 const storageEvent = (oldValue: string | null, newValue: string | null) =>
   window.dispatchEvent(
     new StorageEvent('storage', { key: 'refreshToken', oldValue, newValue, storageArea: localStorage })
   );
+
+// Login changes, here or in another tab. Each one is only an event for the page.
+const endHere = () => {
+  clearTokens();
+  window.dispatchEvent(new CustomEvent(LOGIN_ENDED_EVENT));
+};
 const signOutElsewhere = () => {
   clearTokens();
   storageEvent('r1', null);
 };
 const signInElsewhere = () => {
-  storeTokens(FRESH_TOKEN, 'r9');
+  storeTokens(OTHER_TOKEN, 'r9');
   storageEvent(null, 'r9');
 };
-const newUser = { ...user, id: 'user-2', email: 'new@example.com' };
+const otherPersonElsewhere = () => {
+  storeTokens(OTHER_TOKEN, 'r9');
+  storageEvent('r1', 'r9');
+};
+const renewalHere = () => {
+  storeTokens(FRESH_TOKEN, 'r2');
+  window.dispatchEvent(new CustomEvent(LOGIN_RENEWED_EVENT));
+};
+const renewalElsewhere = () => {
+  storeTokens(FRESH_TOKEN, 'r2');
+  storageEvent('r1', 'r2');
+};
+const unreadableRenewalElsewhere = () => {
+  storeTokens('a2', 'r2');
+  storageEvent('r1', 'r2');
+};
+/** The same person again; the browser tells this tab late. */
+const samePersonAgainElsewhere = () => {
+  storeTokens(FRESH_TOKEN, 'r9');
+  storageEvent('r1', null);
+  storageEvent(null, 'r9');
+};
+/** Somebody else; the browser tells this tab late. */
+const signOutAndInElsewhere = () => {
+  storeTokens(OTHER_TOKEN, 'r9');
+  storageEvent('r1', null);
+  storageEvent(null, 'r9');
+};
+/** Two ends at the same time. */
+const endTwice = () => {
+  signOutElsewhere();
+  endHere();
+};
+const named = (changes: Array<() => void>) =>
+  changes.map((change): [string, () => void] => [change.name, change]);
+const ENDS = [endHere, signOutElsewhere, endTwice];
+const RENEWALS = [renewalHere, renewalElsewhere, unreadableRenewalElsewhere];
+const OTHER_PERSON = [otherPersonElsewhere, signOutAndInElsewhere];
+const ALL = [...ENDS, ...RENEWALS, ...OTHER_PERSON, signInElsewhere];
 
 const tokens = () => [localStorage.getItem('token'), localStorage.getItem('refreshToken')];
-const shown = () => screen.getByTestId('user').textContent;
+/** The e-mail that the person can see, or 'hidden'. */
+const shown = () => {
+  const element = screen.queryByTestId('user');
+  return !element || element.closest('[hidden]') ? 'hidden' : element.textContent;
+};
+const isWaiting = () => screen.queryByText(/did not confirm your login/) !== null;
+/** The page loads that the page asked for. */
+const pageLoads = () => [
+  ...jest.mocked(reloadPage).mock.calls.map(() => 'reload'),
+  ...jest.mocked(openPage).mock.calls.map(([url]) => url),
+];
 const advance = (ms: number) => act(async () => { await jest.advanceTimersByTimeAsync(ms); });
 
-async function dispatch(name: string) {
-  act(() => { window.dispatchEvent(new CustomEvent(name)); });
+async function after(change: () => void) {
+  act(change);
   await advance(0);
 }
 
@@ -194,30 +236,50 @@ function Page() {
     <>
       <p data-testid="user">{auth.user?.email ?? 'nobody'}</p>
       <p data-testid="device">{auth.isDeviceAuth ? 'device' : 'not-device'}</p>
-      <p data-testid="auth">{auth.isAuthEnabled ? 'enabled' : 'disabled'}</p>
     </>
   );
 }
 
-const app = () => (
-  <MockedProvider link={serverLink}>
-    <AuthProvider>
-      <Page />
-    </AuthProvider>
-  </MockedProvider>
-);
-
 async function renderApp() {
-  const view = render(app());
+  const view = render(
+    <MockedProvider link={serverLink}>
+      <AuthProvider>
+        <Page />
+      </AuthProvider>
+    </MockedProvider>
+  );
   await advance(0);
+  return view;
+}
+
+/** A page that shows nobody, and no login is stored. */
+async function renderWithNobody() {
+  clearTokens();
+  const view = await renderApp();
+  expect(shown()).toBe('nobody');
+  return view;
+}
+
+/** A page that shows the device. */
+async function renderWithDevice() {
+  clearTokens();
+  deviceStatus.mockReturnValue(approvedDevice);
+  const view = await renderApp();
+  expect(shown()).toBe('device@example.com');
+  return view;
+}
+
+/** A page that waits for the server, because the user could not be loaded. */
+async function renderWaiting() {
+  me.mockImplementation(offline);
+  refreshFetch.mockImplementation(offline);
+  const view = await renderApp();
+  expect(isWaiting()).toBe(true);
   return view;
 }
 
 describe('AuthContext login renewal', () => {
   const originalFetch = global.fetch;
-  let resetStore: jest.SpyInstance;
-  let reFetchQueries: jest.SpyInstance;
-  let clearStore: jest.SpyInstance;
 
   beforeEach(() => {
     jest.useFakeTimers({ now: NOW });
@@ -228,19 +290,16 @@ describe('AuthContext login renewal', () => {
       document.cookie = `${name}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
     }
     window.history.pushState({}, '', '/looks/?a=1');
-    mockPush.mockReset();
-    mockRenders = 0;
+    jest.mocked(reloadPage).mockReset();
+    jest.mocked(openPage).mockReset();
     authEnabled.mockReset().mockReturnValue(true);
     me.mockReset().mockReturnValue(user);
     deviceStatus.mockReset().mockReturnValue(unknownDevice);
+    logout.mockReset().mockReturnValue(true);
     refreshFetch.mockReset().mockReturnValue(renewed);
     global.fetch = jest.fn(async (url: string) =>
       url === '/api/config' ? { ok: false } : { ok: true, json: async () => refreshFetch() }
     ) as unknown as typeof fetch;
-    jest.spyOn(console, 'error').mockImplementation(() => {});
-    resetStore = jest.spyOn(ApolloClient.prototype, 'resetStore');
-    reFetchQueries = jest.spyOn(ApolloClient.prototype, 'reFetchObservableQueries');
-    clearStore = jest.spyOn(ApolloClient.prototype, 'clearStore');
     storeTokens(FRESH_TOKEN, 'r1');
   });
 
@@ -260,8 +319,8 @@ describe('AuthContext login renewal', () => {
 
       expect(refreshFetch).toHaveBeenCalled();
       expect(tokens()).toEqual([FRESH_TOKEN, 'r1']);
-      expect(shown()).toBe('nobody');
-      expect(mockPush).not.toHaveBeenCalled();
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual([]);
     });
 
     it('renews on page load', async () => {
@@ -274,6 +333,7 @@ describe('AuthContext login renewal', () => {
       expect(tokens()).toEqual(['a2', 'r2']);
       expect(document.cookie).toContain('lacylights_token=1');
       expect(deviceStatus).not.toHaveBeenCalled();
+      expect(pageLoads()).toEqual([]);
     });
 
     it('sets the session cookie again when the user is found', async () => {
@@ -290,106 +350,107 @@ describe('AuthContext login renewal', () => {
       await renderApp();
 
       expect(tokens()).toEqual([null, null]);
-      expect(shown()).toBe('nobody');
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
-    });
-
-    it('falls back to an approved device when the session ended', async () => {
-      me.mockReturnValue(null);
-      refreshFetch.mockReturnValue(refused('session has expired'));
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-
-      expect(tokens()).toEqual([null, null]);
-      expect(shown()).toBe('device@example.com');
-      expect(mockPush).not.toHaveBeenCalled();
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual([LOGIN_URL]);
     });
 
     it('shows the login page when another renewal ended the session on page load', async () => {
-      me.mockImplementationOnce(endedElsewhere);
+      me.mockImplementationOnce(() => {
+        endHere();
+        return null;
+      });
       await renderApp();
 
       expect(refreshFetch).not.toHaveBeenCalled();
-      expect(shown()).toBe('nobody');
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
-    });
-
-    it('falls back to an approved device when another renewal ended the session', async () => {
-      me.mockImplementationOnce(endedElsewhere);
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-
-      expect(shown()).toBe('device@example.com');
-      expect(mockPush).not.toHaveBeenCalled();
-      // Page load does this once. The handler for later ends did not run too.
-      expect(deviceStatus).toHaveBeenCalledTimes(1);
-      expect(resetStore).not.toHaveBeenCalled();
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual([LOGIN_URL]);
     });
 
     it('does not show the login page when someone logged out during page load', async () => {
       me.mockImplementationOnce(() => {
-        clearTokens();
+        clearTokens(); // without an event
         return null;
       });
       await renderApp();
 
       expect(shown()).toBe('nobody');
-      expect(mockPush).not.toHaveBeenCalled();
+      expect(pageLoads()).toEqual([]);
     });
 
-    it('loads the user when a late renewal works', async () => {
-      me.mockImplementation(offline);
-      refreshFetch.mockImplementation(offline);
+    it.each(['GetAuthEnabled', 'GetMe'])('hears an end while it waits for %s', async (name) => {
+      const release = hold(name);
       await renderApp();
-      expect(shown()).toBe('nobody');
+      await after(endHere);
+      expect(pageLoads()).toEqual([LOGIN_URL]); // at once
 
-      me.mockReturnValue(user);
-      refreshFetch.mockReturnValue(renewed);
-      await advance(RENEWAL_CHECK_MS);
-
-      expect(shown()).toBe('user@example.com');
-      expect(reFetchQueries).toHaveBeenCalledTimes(1);
-    });
-
-    it('recovers when the network was down for the whole page load', async () => {
       authEnabled.mockImplementation(offline);
-      me.mockImplementation(offline);
+      release(); // `me` still answers with the old user
+      await advance(60 * MINUTE);
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual([LOGIN_URL]);
+    });
+
+    it('does nothing once the page was left', async () => {
+      const release = hold('GetMe');
+      const { unmount } = await renderApp();
+      unmount();
+      await after(endHere);
+      release();
+      await advance(60 * MINUTE);
+
+      expect(pageLoads()).toEqual([]);
+    });
+
+    it.each(named(RENEWALS))('goes on as usual at %s', async (_name, renewal) => {
+      const release = hold('GetMe');
+      await renderApp();
+      await after(renewal);
+      release();
+      await advance(MINUTE);
+
+      expect(shown()).toBe('user@example.com');
+      expect(pageLoads()).toEqual([]);
+    });
+
+    it('loads the page again when the login changed hands without an event', async () => {
+      const release = hold('GetMe');
+      await renderApp();
+      storeTokens(OTHER_TOKEN, 'r9');
+      release(); // `me` still answers with the old user
+      await advance(0);
+
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual(['reload']);
+    });
+
+    it('does not use the device while a login is stored', async () => {
+      me.mockReturnValue(null);
       refreshFetch.mockImplementation(offline);
-      await renderApp();
-      expect(shown()).toBe('nobody');
-      expect(screen.getByTestId('auth')).toHaveTextContent('disabled');
-
-      authEnabled.mockReturnValue(true);
-      me.mockReturnValue(user);
-      refreshFetch.mockReturnValue(renewed);
-      await advance(RENEWAL_CHECK_MS);
-
-      expect(shown()).toBe('user@example.com');
-      expect(screen.getByTestId('auth')).toHaveTextContent('enabled');
-      expect(document.cookie).toContain('lacylights_auth_enabled=true');
-    });
-
-    it('recovers when only the first check failed', async () => {
-      authEnabled.mockImplementationOnce(offline);
+      deviceStatus.mockReturnValue(approvedDevice);
       await renderApp();
 
-      expect(shown()).toBe('user@example.com');
-      expect(screen.getByTestId('auth')).toHaveTextContent('enabled');
+      expect(deviceStatus).not.toHaveBeenCalled();
+      expect(isWaiting()).toBe(true);
     });
 
-    it('runs page load only once', async () => {
-      const { rerender } = await renderApp();
-      mockRenders = 0; // new router objects again
-      for (let i = 0; i < 10; i += 1) {
-        rerender(app());
-        await advance(0);
-      }
+    it('loads a user who signed in while the device was checked', async () => {
+      clearTokens();
+      window.history.pushState({}, '', '/login');
+      me.mockReturnValue(otherUser);
+      const release = hold('CheckDeviceAuthorization');
+      await renderApp();
+      await after(signInElsewhere);
+      document.cookie = 'lacylights_token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+      release();
+      await advance(0);
 
-      expect(authEnabled).toHaveBeenCalledTimes(1);
+      expect(shown()).toBe('other@example.com');
+      expect(document.cookie).toContain('lacylights_token=1');
+      expect(pageLoads()).toEqual([]);
     });
   });
 
-  describe('in the background', () => {
+  describe('after page load', () => {
     it('renews in the background', async () => {
       await renderApp();
       await advance(9 * MINUTE);
@@ -398,6 +459,8 @@ describe('AuthContext login renewal', () => {
       await advance(2 * MINUTE);
       expect(refreshFetch).toHaveBeenCalledTimes(1);
       expect(tokens()).toEqual(['a2', 'r2']);
+      expect(shown()).toBe('user@example.com');
+      expect(pageLoads()).toEqual([]);
     });
 
     it('does nothing when auth is off', async () => {
@@ -407,549 +470,263 @@ describe('AuthContext login renewal', () => {
 
       expect(refreshFetch).toHaveBeenCalledTimes(0);
       expect(tokens()).toEqual([FRESH_TOKEN, 'r1']);
-    });
-
-    it('does not load the user again for a normal renewal', async () => {
-      await renderApp();
-      await dispatch(LOGIN_RENEWED_EVENT);
-
-      expect(me).toHaveBeenCalledTimes(1);
-      expect(reFetchQueries).not.toHaveBeenCalled();
-    });
-
-    it('replaces a device login when a late renewal works', async () => {
-      me.mockReturnValue(null);
-      refreshFetch.mockImplementation(offline);
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-      expect(shown()).toBe('device@example.com');
-      expect(document.cookie).toContain('lacylights_device_auth=1');
-
-      me.mockReturnValue(user);
-      refreshFetch.mockReturnValue(renewed);
-      await advance(RENEWAL_CHECK_MS);
-
-      expect(shown()).toBe('user@example.com');
-      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
-      expect(document.cookie).not.toContain('lacylights_device_auth');
-    });
-
-    it('stays as it is when the user cannot be loaded after a renewal', async () => {
-      me.mockReturnValue(null);
-      refreshFetch.mockImplementation(offline);
-      await renderApp();
-      await dispatch(LOGIN_RENEWED_EVENT);
-
+      expect(authEnabled).toHaveBeenCalledTimes(1);
       expect(shown()).toBe('nobody');
-      expect(reFetchQueries).not.toHaveBeenCalled();
+      expect(pageLoads()).toEqual([]);
     });
 
-    it('does not bring back an earlier user when loading the user fails', async () => {
+    it.each(named(RENEWALS))('loads nothing at %s', async (_name, renewal) => {
+      const resetStore = jest.spyOn(ApolloClient.prototype, 'resetStore');
       await renderApp();
-      await dispatch(LOGIN_ENDED_EVENT);
-      me.mockImplementation(offline);
-      await dispatch(LOGIN_RENEWED_EVENT);
+      await after(renewal);
 
-      expect(me).toHaveBeenCalledTimes(2);
-      expect(shown()).toBe('nobody');
-    });
-
-    it('ignores an error from refetching page data', async () => {
-      me.mockReturnValueOnce(null);
-      refreshFetch.mockImplementation(offline);
-      await renderApp();
-      reFetchQueries.mockRejectedValue(new Error('offline'));
-      await dispatch(LOGIN_RENEWED_EVENT);
-
-      expect(reFetchQueries).toHaveBeenCalledTimes(1);
-      expect(shown()).toBe('user@example.com');
-    });
-  });
-
-  describe('when the session ends later', () => {
-    it('shows the login page when the session ends later', async () => {
-      await renderApp();
-      expect(shown()).toBe('user@example.com');
-      await dispatch(LOGIN_ENDED_EVENT);
-
-      expect(shown()).toBe('nobody');
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
-      expect(resetStore).not.toHaveBeenCalled();
-    });
-
-    it('does not push the login page onto itself', async () => {
-      window.history.pushState({}, '', '/login');
-      await renderApp();
-      await dispatch(LOGIN_ENDED_EVENT);
-
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-
-    it('refreshes page data after falling back to the device', async () => {
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-      resetStore.mockRejectedValue(new Error('offline')); // ignored, as in logout
-      await dispatch(LOGIN_ENDED_EVENT);
-
-      expect(shown()).toBe('device@example.com');
-      expect(screen.getByTestId('device')).toHaveTextContent(/^device$/);
-      expect(resetStore).toHaveBeenCalledTimes(1);
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('the old data when the session ends', () => {
-    it('is removed before the login page is shown', async () => {
-      await renderApp();
-      clearStore.mockRejectedValue(new Error('offline')); // ignored
-      await dispatch(LOGIN_ENDED_EVENT);
-
-      expect(clearStore).toHaveBeenCalledTimes(1);
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
-      expect(clearStore.mock.invocationCallOrder[0]).toBeLessThan(
-        mockPush.mock.invocationCallOrder[0]
-      );
-    });
-
-    it('is removed on the login page too', async () => {
-      window.history.pushState({}, '', '/login');
-      await renderApp();
-      await dispatch(LOGIN_ENDED_EVENT);
-
-      expect(clearStore).toHaveBeenCalledTimes(1);
-    });
-
-    it('is removed during page load before the login page is shown', async () => {
-      me.mockImplementationOnce(endedElsewhere);
-      await renderApp();
-
-      expect(clearStore).toHaveBeenCalledTimes(1);
-      expect(clearStore.mock.invocationCallOrder[0]).toBeLessThan(
-        mockPush.mock.invocationCallOrder[0]
-      );
-    });
-
-    it('is removed during page load when a device takes over', async () => {
-      me.mockImplementationOnce(endedElsewhere);
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-
-      expect(clearStore).toHaveBeenCalledTimes(1);
-      expect(shown()).toBe('device@example.com');
-    });
-
-    it('is kept during page load when nothing ended', async () => {
-      me.mockReturnValue(null);
-      refreshFetch.mockImplementation(offline);
-      await renderApp();
-
-      expect(clearStore).not.toHaveBeenCalled();
-    });
-
-    it('shows that auth is on when a device takes over after a failed check', async () => {
-      authEnabled.mockImplementation(offline);
-      me.mockImplementation(offline);
-      refreshFetch.mockImplementation(offline);
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-      expect(screen.getByTestId('auth')).toHaveTextContent('disabled');
-
-      refreshFetch.mockReturnValue(refused('session has expired'));
-      await advance(RENEWAL_CHECK_MS);
-
-      expect(shown()).toBe('device@example.com');
-      expect(screen.getByTestId('auth')).toHaveTextContent('enabled');
-      expect(document.cookie).toContain('lacylights_auth_enabled=true');
-    });
-  });
-
-  describe('when another tab changes the login', () => {
-    it('shows the login page after a sign-out elsewhere', async () => {
-      await renderApp();
-      signOutElsewhere();
-      await advance(0);
-
-      expect(shown()).toBe('nobody');
-      expect(clearStore).toHaveBeenCalledTimes(1);
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
-    });
-
-    it('uses an approved device after a sign-out elsewhere', async () => {
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-      signOutElsewhere();
-      await advance(0);
-
-      expect(shown()).toBe('device@example.com');
-      expect(resetStore).toHaveBeenCalledTimes(1);
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-
-    it('loads the user after a sign-in elsewhere', async () => {
-      clearTokens();
-      await renderApp();
-      expect(shown()).toBe('nobody');
-
-      signInElsewhere();
-      await advance(0);
-
-      expect(shown()).toBe('user@example.com');
-      expect(reFetchQueries).toHaveBeenCalledTimes(1);
-      expect(resetStore).not.toHaveBeenCalled();
-    });
-
-    it('changes nothing for a normal renewal elsewhere', async () => {
-      await renderApp();
-      storeTokens(FRESH_TOKEN, 'r2');
-      storageEvent('r1', 'r2');
-      await advance(0);
-
-      expect(shown()).toBe('user@example.com');
       expect(me).toHaveBeenCalledTimes(1);
       expect(deviceStatus).not.toHaveBeenCalled();
       expect(resetStore).not.toHaveBeenCalled();
-      expect(clearStore).not.toHaveBeenCalled();
-      expect(reFetchQueries).not.toHaveBeenCalled();
-      expect(mockPush).not.toHaveBeenCalled();
     });
 
     it('does nothing for a sign-out elsewhere when auth is off', async () => {
       authEnabled.mockReturnValue(false);
       await renderApp();
-      signOutElsewhere();
-      await advance(0);
+      await after(signOutElsewhere);
 
       expect(deviceStatus).not.toHaveBeenCalled();
-      expect(clearStore).not.toHaveBeenCalled();
-      expect(mockPush).not.toHaveBeenCalled();
+      expect(shown()).toBe('nobody');
+      expect(pageLoads()).toEqual([]);
     });
 
-    it('stays on the login page after a sign-out elsewhere', async () => {
-      window.history.pushState({}, '', '/login');
-      clearTokens();
+    it.each<[string, () => unknown]>([
+      ['the network is down', () => Promise.reject(new Error('offline'))],
+      ['the server answers with HTTP 500', () => ({ ok: false, status: 500 })],
+      ['the server does not answer', () => new Promise(() => {})],
+      ['the error text is unknown', () => ({ ok: true, json: async () => refused('odd') })],
+    ])('keeps the login and the page when %s', async (_name, answer) => {
       await renderApp();
-      deviceStatus.mockClear();
-      signOutElsewhere();
+      const trouble = jest.fn(async () => answer());
+      global.fetch = trouble as unknown as typeof fetch;
       await advance(60 * MINUTE);
 
-      expect(mockPush).not.toHaveBeenCalled();
-      expect(authEnabled).toHaveBeenCalledTimes(1);
-      expect(deviceStatus).toHaveBeenCalledTimes(1);
-    });
-
-    it('opens the login page once for two ends at the same time', async () => {
-      await renderApp();
-      signOutElsewhere();
-      window.dispatchEvent(new CustomEvent(LOGIN_ENDED_EVENT));
-      await advance(0);
-
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
-    });
-
-    it('opens the login page once for a sign-out elsewhere during page load', async () => {
-      // `me` still answers with the old user
-      const release = hold('GetMe');
-      await renderApp();
-      signOutElsewhere();
-      release();
-      await advance(60 * MINUTE);
-
-      expect(shown()).toBe('nobody');
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
-      expect(authEnabled).toHaveBeenCalledTimes(1);
-    });
-
-    it('ends with the new user when all of it happens during page load', async () => {
-      const release = hold('GetMe');
-      await renderApp();
-      signOutElsewhere();
-      signInElsewhere();
-      release();
-      me.mockReturnValueOnce(user).mockReturnValue(newUser);
-      await advance(0);
-
-      expect(shown()).toBe('new@example.com');
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-
-    it('loads the user after a sign-in elsewhere during page load', async () => {
-      clearTokens();
-      const release = hold('CheckDeviceAuthorization');
-      await renderApp();
-      signInElsewhere();
-      release();
-      await advance(0);
-
+      expect(trouble.mock.calls.length).toBeGreaterThan(10);
+      expect(tokens()).toEqual([FRESH_TOKEN, 'r1']);
       expect(shown()).toBe('user@example.com');
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-
-    it('ends with the new user after a sign-out and sign-in elsewhere', async () => {
-      const release = hold('CheckDeviceAuthorization');
-      await renderApp();
-      me.mockReturnValue(newUser);
-      signOutElsewhere();
-      signInElsewhere(); // before the device check is answered
-      release();
-      await advance(0);
-
-      expect(shown()).toBe('new@example.com');
-      expect(resetStore).toHaveBeenCalledTimes(1); // the old user's data is gone
-      expect(clearStore).not.toHaveBeenCalled();
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-
-    it('ends with the new user when the sign-out is heard after the sign-in', async () => {
-      await renderApp();
-      me.mockReturnValue(newUser);
-      storeTokens(FRESH_TOKEN, 'r9');
-      storageEvent('r1', null);
-      storageEvent(null, 'r9');
-      await advance(0);
-
-      expect(shown()).toBe('new@example.com');
-      expect(resetStore).toHaveBeenCalledTimes(1);
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-
-    it('keeps the new user when the device is approved late', async () => {
-      const release = hold('CheckDeviceAuthorization');
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-      me.mockReturnValue(newUser);
-      signOutElsewhere();
-      await advance(0);
-      signInElsewhere();
-      await advance(0);
-      expect(shown()).toBe('new@example.com');
-
-      release();
-      await advance(0);
-
-      expect(shown()).toBe('new@example.com');
-      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
-      expect(document.cookie).not.toContain('lacylights_device_auth');
-    });
-
-    it('ignores a device answer that arrives while the new user is loaded', async () => {
-      const releaseDevice = hold('CheckDeviceAuthorization');
-      deviceStatus.mockReturnValue(approvedDevice);
-      await renderApp();
-      const releaseMe = hold('GetMe');
-      me.mockReturnValue(newUser);
-      signOutElsewhere();
-      signInElsewhere();
-      releaseDevice();
-      await advance(0);
-      expect(shown()).toBe('nobody');
-      expect(document.cookie).not.toContain('lacylights_device_auth');
-
-      releaseMe();
-      await advance(0);
-      expect(shown()).toBe('new@example.com');
-    });
-
-    it('removes the old data even when the new user cannot be loaded', async () => {
-      const release = hold('CheckDeviceAuthorization');
-      await renderApp();
-      me.mockImplementation(offline);
-      signOutElsewhere();
-      signInElsewhere();
-      release();
-      await advance(0);
-
-      expect(shown()).toBe('nobody');
-      expect(resetStore).toHaveBeenCalledTimes(1);
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-
-    it('does not show a user who signed out while the page loaded them', async () => {
-      clearTokens();
-      await renderApp();
-      const release = hold('GetMe');
-      signInElsewhere();
-      await advance(0);
-      signOutElsewhere();
-      release();
-      await advance(0);
-
-      expect(shown()).toBe('nobody');
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
-    });
-
-    it('keeps page data at a later sign-in, once the old data is gone', async () => {
-      await renderApp();
-      signOutElsewhere();
-      await advance(0);
-      signInElsewhere();
-      await advance(0);
-
-      expect(shown()).toBe('user@example.com');
-      expect(clearStore).toHaveBeenCalledTimes(1);
-      expect(resetStore).not.toHaveBeenCalled();
+      expect(pageLoads()).toEqual([]);
     });
   });
 
-  describe('while the device check after an end is waiting', () => {
-    it.each([
-      ['sign-in', () => auth.login('new@example.com', 'x')],
-      ['registration', () => auth.register({ email: 'new@example.com', password: 'x' })],
-    ])('a %s on this page wins', async (_name, signIn) => {
-      deviceStatus.mockReturnValue(approvedDevice);
-      const { unmount } = await renderApp();
-      const release = hold('CheckDeviceAuthorization');
-      signOutElsewhere();
-      await advance(0);
+  describe('while the page waits for the server', () => {
+    it('hides its content and offers to sign in again', async () => {
+      await renderWaiting();
 
-      me.mockReturnValue(newUser);
-      await act(async () => { await signIn(); });
-      expect(resetStore).toHaveBeenCalledTimes(1); // the old user's data is gone
-      release();
-      await advance(0);
-
-      expect(shown()).toBe('new@example.com');
-      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
-      expect(tokens()).toEqual([FRESH_TOKEN, 'r9']);
-      expect(clearStore).not.toHaveBeenCalled();
-      expect(resetStore).toHaveBeenCalledTimes(1);
-      expect(mockPush).not.toHaveBeenCalled();
-
-      // Leaving the login page keeps the new user's data
-      unmount();
-      expect(clearStore).not.toHaveBeenCalled();
+      expect(screen.getByTestId('user')).not.toBeVisible();
+      expect(screen.getByRole('link', { name: 'Sign in again' })).toHaveAttribute('href', LOGIN_URL);
     });
 
-    it.each([
-      ['sign-out', () => auth.logout()],
-      ['sign-out everywhere', () => auth.logoutAll()],
-    ])('a %s on this page wins', async (_name, signOut) => {
-      deviceStatus.mockReturnValue(approvedDevice);
-      const { unmount } = await renderApp();
-      const release = hold('CheckDeviceAuthorization');
-      signOutElsewhere();
-      await advance(0);
+    it('loads the user when a late renewal works', async () => {
+      await renderWaiting();
+      me.mockImplementation(meOnceRenewed);
+      await advance(2 * RENEWAL_CHECK_MS);
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual([]);
 
-      let done: Promise<void> | undefined;
-      act(() => { done = signOut(); });
-      await advance(0);
-      release();
-      await act(async () => { await done; });
-      await advance(0);
-
-      expect(shown()).toBe('device@example.com');
-      expect(mockPush).not.toHaveBeenCalled();
-
-      unmount();
-      expect(clearStore).not.toHaveBeenCalled();
+      refreshFetch.mockReturnValue(renewed);
+      await advance(2 * RENEWAL_CHECK_MS);
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual(['reload']);
     });
 
-    it.each([
-      ['sign-out', () => auth.logout()],
-      ['sign-out everywhere', () => auth.logoutAll()],
-    ])('a sign-in elsewhere wins over a %s on this page', async (_name, signOut) => {
-      deviceStatus.mockReturnValue(approvedDevice);
+    it('recovers when the network was down for the whole page load', async () => {
+      authEnabled.mockImplementation(offline);
+      me.mockImplementation(offline);
+      refreshFetch.mockImplementation(offline);
+      jest.setSystemTime(NOW + 20 * MINUTE); // the login is due, only the timer can renew it
       await renderApp();
-      const release = hold('CheckDeviceAuthorization');
-      let done: Promise<void> | undefined;
-      act(() => { done = signOut(); });
-      await advance(0);
+      await advance(MINUTE);
+      expect(isWaiting()).toBe(true);
+      expect(screen.queryByTestId('user')).not.toBeInTheDocument(); // not even hidden
+      expect(pageLoads()).toEqual([]);
 
-      me.mockReturnValue(newUser);
-      signInElsewhere();
-      await advance(0);
+      authEnabled.mockReturnValue(true);
+      me.mockImplementation(meOnceRenewed);
+      refreshFetch.mockReturnValue(renewed);
+      await advance(RENEWAL_CHECK_MS + WAITING_CHECK_MS);
+      expect(pageLoads()).toEqual(['reload']);
+    });
+
+    it('recovers when only the first check failed', async () => {
+      authEnabled.mockImplementationOnce(offline);
+      await renderApp();
+      expect(isWaiting()).toBe(true);
+      expect(screen.queryByTestId('user')).not.toBeInTheDocument();
+
+      await advance(WAITING_CHECK_MS);
+      expect(pageLoads()).toEqual(['reload']);
+    });
+
+    it('does not ask again while a question is open', async () => {
+      await renderWaiting();
+      authEnabled.mockClear();
+      me.mockReset().mockReturnValue(user);
+      const release = hold('GetMe');
+      await advance(MINUTE);
+      expect(authEnabled).toHaveBeenCalledTimes(1);
+
       release();
-      await act(async () => { await done; });
       await advance(0);
+      expect(pageLoads()).toEqual(['reload']);
+    });
 
-      expect(shown()).toBe('new@example.com');
+    it('ignores an answer that arrives after the page was left', async () => {
+      const { unmount } = await renderWaiting();
+      me.mockReset().mockReturnValue(user);
+      const release = hold('GetMe');
+      await advance(WAITING_CHECK_MS);
+      unmount();
+      release();
+      await advance(MINUTE);
+
+      expect(me).toHaveBeenCalledTimes(1);
+      expect(pageLoads()).toEqual([]);
+    });
+  });
+
+  // The rows of the design's state table
+  const onLoginPage = (open: () => Promise<unknown>) => async () => {
+    window.history.pushState({}, '', '/login?redirect=%2Flooks%2F');
+    await open();
+  };
+  const open = {
+    loading: async () => {
+      clearTokens();
+      hold('GetAuthEnabled');
+      await renderApp();
+    },
+    failing: async () => {
+      me.mockImplementation(offline);
+      refreshFetch.mockImplementation(offline);
+      await renderApp();
+    },
+  };
+  describe.each<[string, () => Promise<unknown>, string, Array<() => void>, Array<() => void>, Array<() => void>]>([
+    // page, how to open it, what it shows, login page at, reload at, nothing at
+    ['a page with a user', renderApp, 'user@example.com', ENDS, OTHER_PERSON, [...RENEWALS, samePersonAgainElsewhere]],
+    ['a page with nobody', renderWithNobody, 'nobody', ENDS, [signInElsewhere], []],
+    ['a page with a device', renderWithDevice, 'device@example.com', [], [signInElsewhere], [...ENDS, ...RENEWALS]],
+    ['a page that loads', open.loading, 'hidden', ENDS, [signInElsewhere], RENEWALS],
+    ['a page that waits', renderWaiting, 'hidden', ENDS, [signInElsewhere, signOutAndInElsewhere], RENEWALS],
+    ['the login page with nobody', onLoginPage(renderWithNobody), 'nobody', [], [], ALL],
+    ['the login page with a user', onLoginPage(renderApp), 'user@example.com', [], [], ALL],
+    ['the login page with a device', onLoginPage(renderWithDevice), 'device@example.com', [], [], ALL],
+    ['the login page that loads', onLoginPage(open.loading), 'hidden', [], [], ALL],
+    ['the login page with a failing server', onLoginPage(open.failing), 'nobody', [], [], ALL],
+  ])('%s', (_page, openIt, shows, loginAt, reloadAt, nothingAt) => {
+    const expectAfter = async (change: () => void, expected: string[]) => {
+      await openIt();
+      expect(shown()).toBe(shows);
+      act(change);
+      expect(shown()).toBe(expected.length ? 'hidden' : shows); // at once
+
+      await advance(10 * MINUTE);
+      expect(shown()).toBe(expected.length ? 'hidden' : shows);
+      expect(pageLoads()).toEqual(expected);
+    };
+
+    if (loginAt.length) {
+      it.each(named(loginAt))('opens the login page once at %s', (_name, change) => expectAfter(change, [LOGIN_URL]));
+    }
+    if (reloadAt.length) {
+      it.each(named(reloadAt))('loads again once at %s', (_name, change) => expectAfter(change, ['reload']));
+    }
+    if (nothingAt.length) {
+      it.each(named(nothingAt))('does nothing at %s', (_name, change) => expectAfter(change, []));
+    }
+  });
+
+  describe('changes on this page', () => {
+    it.each([
+      ['sign-in', () => auth.login('other@example.com', 'x')],
+      ['registration', () => auth.register({ email: 'other@example.com', password: 'x' })],
+    ])('a %s shows the new user without a page load', async (_name, signIn) => {
+      window.history.pushState({}, '', '/login');
+      const resetStore = jest.spyOn(ApolloClient.prototype, 'resetStore');
+      await renderWithNobody();
+      me.mockReturnValue(otherUser);
+      await act(async () => { await signIn(); });
+      await advance(MINUTE);
+
+      expect(shown()).toBe('other@example.com');
+      expect(tokens()).toEqual([OTHER_TOKEN, 'r9']);
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(pageLoads()).toEqual([]);
+    });
+
+    it('a sign-in replaces the device without a page load', async () => {
+      window.history.pushState({}, '', '/login');
+      await renderWithDevice();
+      me.mockReturnValue(otherUser);
+      await act(async () => { await auth.login('other@example.com', 'x'); });
+      await advance(MINUTE);
+
+      expect(shown()).toBe('other@example.com');
       expect(screen.getByTestId('device')).toHaveTextContent('not-device');
       expect(document.cookie).not.toContain('lacylights_device_auth');
+      expect(pageLoads()).toEqual([]);
     });
 
-    it('leaving the page removes the old data and opens no login page', async () => {
-      const { unmount } = await renderApp();
-      const release = hold('CheckDeviceAuthorization');
-      signOutElsewhere();
-      await advance(0);
-      expect(clearStore).not.toHaveBeenCalled();
+    const SIGN_OUTS: Array<[string, () => Promise<void>]> = [
+      ['sign-out', () => auth.logout()],
+      ['sign-out everywhere', () => auth.logoutAll()],
+    ];
 
-      unmount();
-      expect(clearStore).toHaveBeenCalledTimes(1);
-      release();
-      await advance(0);
-
-      expect(clearStore).toHaveBeenCalledTimes(1);
-      expect(mockPush).not.toHaveBeenCalled();
-    });
-
-    it('a late answer changes nothing after the page was left', async () => {
-      const { unmount } = await renderApp();
-      const release = hold('CheckDeviceAuthorization');
-      signOutElsewhere();
-      await advance(0);
-      unmount();
-
-      // The next page uses the device
-      document.cookie = 'lacylights_device_auth=1; path=/';
-      release();
-      await advance(0);
-
-      expect(document.cookie).toContain('lacylights_device_auth=1');
-    });
-
-    it('a sign-in elsewhere replaces a device whose data is still loading', async () => {
-      deviceStatus.mockReturnValue(approvedDevice);
-      let loaded!: () => void;
+    it.each(SIGN_OUTS)('a %s shows nobody without a page load', async (_name, signOut) => {
+      const resetStore = jest.spyOn(ApolloClient.prototype, 'resetStore');
       await renderApp();
-      resetStore.mockReturnValueOnce(new Promise<void>((resolve) => { loaded = resolve; }));
-      signOutElsewhere();
-      await advance(0);
-      me.mockReturnValue(newUser);
-      signInElsewhere();
-      await advance(0);
-      loaded();
-      await advance(0);
-
-      expect(shown()).toBe('new@example.com');
-      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
-      expect(resetStore).toHaveBeenCalledTimes(2); // also removes what the device loaded
-    });
-
-    it('a sign-out elsewhere wins while the data of a new user is still loading', async () => {
-      await renderApp();
-      let loaded!: () => void;
-      reFetchQueries.mockReturnValueOnce(new Promise((resolve) => { loaded = () => resolve([]); }));
-      await dispatch(LOGIN_ENDED_EVENT);
-      mockPush.mockReset();
-      signInElsewhere();
-      await advance(0);
-      signOutElsewhere();
-      await advance(0);
-      loaded();
-      await advance(0);
+      await act(async () => { await signOut(); });
+      await advance(MINUTE);
 
       expect(shown()).toBe('nobody');
-      expect(mockPush.mock.calls).toEqual([[LOGIN_URL]]);
+      expect(tokens()).toEqual([null, null]);
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(pageLoads()).toEqual([]);
     });
 
-    it('once a device took over, a sign-in elsewhere removes no old data again', async () => {
+    it.each(SIGN_OUTS)('a %s shows an approved device without a page load', async (_name, signOut) => {
       deviceStatus.mockReturnValue(approvedDevice);
       await renderApp();
-      signOutElsewhere();
-      await advance(0);
-      expect(resetStore).toHaveBeenCalledTimes(1);
-      signInElsewhere();
-      await advance(0);
+      await act(async () => { await signOut(); });
+      await advance(MINUTE);
 
-      expect(shown()).toBe('user@example.com');
-      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(shown()).toBe('device@example.com');
+      expect(document.cookie).toContain('lacylights_device_auth=1');
+      expect(pageLoads()).toEqual([]);
     });
 
-    it('leaving the page removes nothing when no login ended', async () => {
-      const { unmount } = await renderApp();
-      unmount();
+    it.each(SIGN_OUTS)('a %s leaves once if its request ends the login', async (_name, signOut) => {
+      await renderApp();
+      logout.mockImplementation(() => {
+        endHere();
+        return offline();
+      });
+      await act(async () => { await signOut(); });
+      await advance(MINUTE);
 
-      expect(clearStore).not.toHaveBeenCalled();
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual([LOGIN_URL]);
+    });
+
+    it.each(SIGN_OUTS)('a sign-in elsewhere wins over a %s on this page', async (_name, signOut) => {
+      deviceStatus.mockReturnValue(approvedDevice);
+      await renderApp();
+      const release = hold('CheckDeviceAuthorization');
+      let done: Promise<void> | undefined;
+      act(() => { done = signOut(); });
+      await advance(0);
+      await after(signInElsewhere);
+      release();
+      await act(async () => { await done; });
+      await advance(MINUTE);
+
+      expect(shown()).toBe('hidden');
+      expect(pageLoads()).toEqual(['reload']);
     });
   });
 
@@ -970,6 +747,7 @@ describe('AuthContext login renewal', () => {
         await expect(auth.refresh()).rejects.toThrow('Token refresh failed');
       });
       expect(tokens()).toEqual(['a2', 'r2']);
+      expect(pageLoads()).toEqual([]);
     });
 
     it('refresh() needs a refresh token', async () => {

@@ -140,3 +140,22 @@ export function getTokenReceivedAt(): number | null {
     return null;
   }
 }
+
+/**
+ * Reads the content of a token without checking it. Throws if it cannot be read.
+ */
+export function readTokenPayload(token: string): { iat: number; exp: number; uid?: string } {
+  const base64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+  return JSON.parse(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')));
+}
+
+/**
+ * The user ID that a token belongs to, or null if it cannot be read.
+ */
+export function getTokenOwner(token: string): string | null {
+  try {
+    return readTokenPayload(token).uid ?? null;
+  } catch {
+    return null;
+  }
+}
