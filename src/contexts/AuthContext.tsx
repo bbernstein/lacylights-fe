@@ -48,6 +48,8 @@ const AUTH_ENABLED_COOKIE = 'lacylights_auth_enabled';
 
 /** How often a page that waits for the server asks again. */
 const WAITING_CHECK_MS = 5_000;
+/** How long such a page waits for an answer before it gives up and asks again. */
+const WAITING_TIMEOUT_MS = 30_000;
 
 /**
  * Authentication context for managing user sessions.
@@ -349,16 +351,22 @@ export function AuthProvider({ children }: AuthProviderProps) {
     const askAgain = async () => {
       if (isAsking) return;
       isAsking = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), WAITING_TIMEOUT_MS);
       try {
-        const fetchPolicy = 'network-only';
-        const { data: auth } = await apolloClient.query({ query: GET_AUTH_ENABLED, fetchPolicy });
+        const options = {
+          fetchPolicy: 'network-only',
+          context: { fetchOptions: { signal: controller.signal } },
+        } as const;
+        const { data: auth } = await apolloClient.query({ query: GET_AUTH_ENABLED, ...options });
         const isAnswered =
           auth.authEnabled === false ||
-          (await apolloClient.query({ query: GET_ME, fetchPolicy })).data.me;
+          (await apolloClient.query({ query: GET_ME, ...options })).data.me;
         if (!stopped && isAnswered) leavePage();
       } catch {
         // Ask again next time
       }
+      clearTimeout(timeout);
       isAsking = false;
     };
     const timer = setInterval(askAgain, WAITING_CHECK_MS);

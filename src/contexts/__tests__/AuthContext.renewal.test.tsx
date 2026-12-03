@@ -26,6 +26,8 @@ const MINUTE = 60 * 1000;
 const LOGIN_URL = '/login?redirect=%2Flooks%2F%3Fa%3D1';
 /** How often a waiting page asks the server. */
 const WAITING_CHECK_MS = 5_000;
+/** When a waiting page stops waiting for an answer. */
+const WAITING_TIMEOUT_MS = 30_000;
 
 /** A token that lives 15 minutes. */
 const tokenOf = (uid: string) => {
@@ -139,6 +141,9 @@ const serverLink = new ApolloLink(
           observer.error(error);
         }
       };
+      // Like HttpLink: a request whose signal is aborted fails
+      const signal: AbortSignal | undefined = operation.getContext().fetchOptions?.signal;
+      signal?.addEventListener('abort', () => observer.error(new Error('aborted')));
       const wait = held[operation.operationName];
       if (wait) void wait.then(answer);
       else answer();
@@ -567,11 +572,24 @@ describe('AuthContext login renewal', () => {
       authEnabled.mockClear();
       me.mockReset().mockReturnValue(user);
       const release = hold('GetMe');
-      await advance(MINUTE);
+      await advance(WAITING_TIMEOUT_MS);
       expect(authEnabled).toHaveBeenCalledTimes(1);
 
       release();
       await advance(0);
+      expect(pageLoads()).toEqual(['reload']);
+    });
+
+    it.each(['GetAuthEnabled', 'GetMe'])('asks again when %s gets no answer', async (name) => {
+      await renderWaiting();
+      me.mockReset().mockReturnValue(user);
+      hold(name);
+      await advance(WAITING_CHECK_MS);
+      delete held[name]; // only later requests are answered
+      await advance(WAITING_TIMEOUT_MS - WAITING_CHECK_MS);
+      expect(pageLoads()).toEqual([]);
+
+      await advance(2 * WAITING_CHECK_MS);
       expect(pageLoads()).toEqual(['reload']);
     });
 
