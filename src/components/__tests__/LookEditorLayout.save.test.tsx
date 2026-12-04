@@ -697,6 +697,16 @@ describe('LookEditorLayout save', () => {
       expect(state().channelValues.get('f1')).toEqual([99, 20]);
     });
 
+    it('gets its own free space under the content on phones, until it is dismissed', async () => {
+      await failSave();
+      const content = () => screen.getByTestId('look-editor-content');
+      expect(content()).toHaveClass('pb-64', 'md:pb-0');
+      expect(content()).not.toHaveClass('pb-36');
+      fireEvent.click(screen.getAllByLabelText('Dismiss save message')[0]);
+      expect(content()).toHaveClass('pb-36', 'md:pb-0');
+      expect(content()).not.toHaveClass('pb-64');
+    });
+
     it('goes away on Discard', async () => {
       await failSave();
       click('Looks');

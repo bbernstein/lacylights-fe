@@ -2001,8 +2001,12 @@ export default function LookEditorLayout({
         />
       )}
 
-      {/* Editor content area */}
-      <div className="flex-1 overflow-hidden relative pb-36 md:pb-0">
+      {/* Editor content area. The free space keeps it clear of the phone's
+          bottom bar, which is taller while it shows a message. */}
+      <div
+        className={`flex-1 overflow-hidden relative md:pb-0 ${saveMessage ? "pb-64" : "pb-36"}`}
+        data-testid="look-editor-content"
+      >
         {lookLoading ? (
           <div className="h-full flex items-center justify-center text-gray-400">
             Loading look...
