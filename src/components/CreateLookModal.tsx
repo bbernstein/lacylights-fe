@@ -1,11 +1,12 @@
 'use client';
 
 import { useState } from 'react';
-import { useMutation, useQuery } from '@apollo/client';
+import { useApolloClient, useMutation, useQuery } from '@apollo/client';
 import { CREATE_LOOK } from '@/graphql/looks';
 import { GET_PROJECT_FIXTURES } from '@/graphql/fixtures';
 import { InstanceChannel, FixtureInstance } from '@/types';
 import { denseToSparse } from '@/utils/channelConversion';
+import { fetchProjectFixtureIds, splitByCurrentFixtures } from '@/utils/staleFixtures';
 import BottomSheet from './BottomSheet';
 import { useIsMobile } from '@/hooks/useMediaQuery';
 
@@ -27,7 +28,11 @@ export default function CreateLookModal({ isOpen, onClose, projectId, onLookCrea
     skip: !projectId,
   });
 
-  const [createLook, { loading: creating }] = useMutation(CREATE_LOOK, {
+  // True from the click on Create, so also during the check before it
+  const [creating, setCreating] = useState(false);
+  const client = useApolloClient();
+
+  const [createLook] = useMutation(CREATE_LOOK, {
     onCompleted: () => {
       onLookCreated();
       handleClose();
@@ -39,9 +44,11 @@ export default function CreateLookModal({ isOpen, onClose, projectId, onLookCrea
 
   const fixtures = fixturesData?.project?.fixtures || [];
 
-  const handleSubmit = (e?: React.FormEvent) => {
+  const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
+    if (creating) return;
     setError(null);
+    setCreating(true);
 
     // Create look with all fixtures at their default values
     // Convert dense default values to sparse format for storage
@@ -56,16 +63,22 @@ export default function CreateLookModal({ isOpen, onClose, projectId, onLookCrea
       };
     });
 
-    createLook({
-      variables: {
-        input: {
-          name,
-          description: description || undefined,
-          projectId,
-          fixtureValues,
+    try {
+      // The list on the screen can be old: leave out fixtures that no longer exist
+      const currentIds = await fetchProjectFixtureIds(client, projectId);
+      await createLook({
+        variables: {
+          input: {
+            name,
+            description: description || undefined,
+            projectId,
+            fixtureValues: splitByCurrentFixtures(fixtureValues, currentIds).kept,
+          },
         },
-      },
-    });
+      });
+    } finally {
+      setCreating(false);
+    }
   };
 
   const handleClose = () => {
@@ -109,6 +122,7 @@ export default function CreateLookModal({ isOpen, onClose, projectId, onLookCrea
           id="look-name"
           type="text"
           value={name}
+          readOnly={creating}
           onChange={(e) => setName(e.target.value)}
           placeholder="e.g., Warm Wash, Blue Special, Blackout"
           required
@@ -123,6 +137,7 @@ export default function CreateLookModal({ isOpen, onClose, projectId, onLookCrea
         <textarea
           id="look-description"
           value={description}
+          readOnly={creating}
           onChange={(e) => setDescription(e.target.value)}
           placeholder="Optional description of this look..."
           rows={3}
