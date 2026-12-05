@@ -145,6 +145,20 @@ render(
 - Use Playwright in `e2e/` directory
 - Test complete user workflows
 - Run against static build for consistency
+- The specs need no backend. `dynamic-routes.spec.ts` only checks URLs and
+  page text. `eos-import-export.spec.ts` answers GraphQL with a `page.route`
+  stub, and fails if the page sends an operation the stub does not answer
+  (add a case to the stub when a page starts sending a new one).
+- Run them with `npm run test:e2e:static` (builds the static export, then
+  runs Playwright in Chromium).
+- Set `E2E_PORT` to use a port other than 3000, e.g.
+  `E2E_PORT=3230 npm run test:e2e:static`. Playwright passes it to the web
+  server as `PORT`.
+- CI runs them in the `e2e` job of `ci.yml` (ubuntu-24.04, because
+  `playwright install --with-deps` does not support ubuntu-latest yet) and
+  uploads the Playwright report and traces as the `playwright-report`
+  artifact. The job is not a required check yet.
+- Specs that need a real backend belong in lacylights-test, not here.
 
 ### Coverage Requirements
 - Lines: 62%

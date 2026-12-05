@@ -96,6 +96,47 @@ jobs:
         file: ./coverage/lcov.info
         fail_ci_if_error: false
 
+  e2e:
+    name: e2e
+    # Pinned to ubuntu-24.04 (like the lacylights-test e2e job) because
+    # 'playwright install --with-deps' does not support ubuntu-latest (26.04)
+    # yet. The specs need no backend: they check routing and page text, and
+    # the Eos spec answers GraphQL with a stub.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: '26.x'
+        cache: 'npm'
+
+    - name: Install dependencies
+      run: npm ci
+
+    - name: Install Playwright Chromium
+      run: npx playwright install chromium --with-deps
+
+    - name: Run Playwright e2e tests against the static export
+      run: npm run test:e2e:static
+      env:
+        CI: true
+
+    - name: Upload Playwright report
+      uses: actions/upload-artifact@v7
+      if: ${{ !cancelled() }}
+      with:
+        name: playwright-report
+        path: |
+          playwright-report/
+          test-results/
+        retention-days: 14
+        if-no-files-found: ignore
+
   security-audit:
     runs-on: ubuntu-latest
     
