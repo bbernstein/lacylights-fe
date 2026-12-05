@@ -218,12 +218,24 @@ export function AuthProvider({ children }: AuthProviderProps) {
    */
   const loadUser = useCallback(async (): Promise<AuthUser | null> => {
     try {
-      const { data } = await fetchMe();
-      return data?.me ?? null;
+      const { data, error } = await fetchMe();
+      // After an error, `data` can still be the answer to an earlier request
+      return error ? null : data?.me ?? null;
     } catch {
       return null;
     }
   }, [fetchMe]);
+
+  /**
+   * Empties the Apollo cache and loads the page's data again. Never rejects.
+   */
+  const reloadData = useCallback(async (): Promise<void> => {
+    try {
+      await apolloClient.resetStore();
+    } catch {
+      // A failed request must not stop the caller; each part of the page shows its own error
+    }
+  }, [apolloClient]);
 
   /**
    * Initialize auth state on mount.
@@ -390,17 +402,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
       setIsDeviceAuth(false);
       setDeviceName(null);
       clearDeviceAuthCookie();
-      // Fetch full user profile after storing tokens
-      const { data: meData } = await fetchMe();
-      if (meData?.me) {
-        setUser(meData.me);
-      }
-      // Clear Apollo cache to refetch any queries that depend on auth
-      await apolloClient.resetStore();
+      // Show nobody until the new user's data is here
+      setUser(null);
+      const newUser = await loadUser();
+      await reloadData();
+      setUser(newUser);
     } else {
       throw new Error('Login failed');
     }
-  }, [loginMutation, fetchMe, apolloClient]);
+  }, [loginMutation, loadUser, reloadData]);
 
   /**
    * Logout current session.
@@ -417,12 +427,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setIsDeviceAuth(false);
     setDeviceName(null);
     clearDeviceAuthCookie();
-    // Clear Apollo cache
-    await apolloClient.resetStore();
+    await reloadData();
 
     // Try device auth fallback — approved devices stay authenticated
     await tryDeviceAuth();
-  }, [logoutMutation, apolloClient, tryDeviceAuth]);
+  }, [logoutMutation, reloadData, tryDeviceAuth]);
 
   /**
    * Logout all sessions for current user.
@@ -439,15 +448,18 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setIsDeviceAuth(false);
     setDeviceName(null);
     clearDeviceAuthCookie();
-    // Clear Apollo cache
-    await apolloClient.resetStore();
+    await reloadData();
 
     // Try device auth fallback — approved devices stay authenticated
     await tryDeviceAuth();
-  }, [logoutAllMutation, apolloClient, tryDeviceAuth]);
+  }, [logoutAllMutation, reloadData, tryDeviceAuth]);
 
   /**
    * Refresh the current session.
+   *
+   * Rejects when there is no refresh token, when the renewal fails, or when
+   * the renewed user cannot be loaded. In the last case the shown user and
+   * the new tokens are kept.
    */
   const refresh = useCallback(async () => {
     if (!getRefreshToken()) {
@@ -459,11 +471,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
 
     // Fetch full user profile after storing new tokens
-    const { data: meData } = await fetchMe();
-    if (meData?.me) {
-      setUser(meData.me);
-    }
-  }, [fetchMe]);
+    const renewedUser = await loadUser();
+    if (!renewedUser) throw new Error('Could not load the user');
+    setUser(renewedUser);
+  }, [loadUser]);
 
   /**
    * Register a new account.
@@ -475,17 +486,19 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
     if (data?.register) {
       storeTokens(data.register.accessToken, data.register.refreshToken);
-      // Fetch full user profile after storing tokens
-      const { data: meData } = await fetchMe();
-      if (meData?.me) {
-        setUser(meData.me);
-      }
-      // Clear Apollo cache to refetch any queries that depend on auth
-      await apolloClient.resetStore();
+      // Clear device auth state — we're upgrading to JWT
+      setIsDeviceAuth(false);
+      setDeviceName(null);
+      clearDeviceAuthCookie();
+      // Show nobody until the new user's data is here
+      setUser(null);
+      const newUser = await loadUser();
+      await reloadData();
+      setUser(newUser);
     } else {
       throw new Error('Registration failed');
     }
-  }, [registerMutation, fetchMe, apolloClient]);
+  }, [registerMutation, loadUser, reloadData]);
 
   /**
    * Check if user has a specific permission.

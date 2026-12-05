@@ -458,6 +458,34 @@ describe('page loads when the person changes', () => {
       expect([shown(), project(), address(), pageLoads]).toEqual([OTHER_USER, 'Show b', '/', 2]);
     });
 
+    const signInHere = () => {
+      fireEvent.change(screen.getByLabelText(/email/i), { target: { value: OTHER_USER } });
+      fireEvent.change(screen.getByLabelText(/password/i), { target: { value: 'x' } });
+      fireEvent.click(screen.getByRole('button', { name: /sign in/i }));
+    };
+
+    it.each([
+      ['', false],
+      [' when one request fails while the data reloads', true],
+    ])('a sign-in here while a device is in use adds no project%s', async (_name, resetEndsEarly) => {
+      if (resetEndsEarly) {
+        const original = ApolloClient.prototype.resetStore;
+        jest.spyOn(ApolloClient.prototype, 'resetStore').mockImplementation(function (this: ApolloClient<unknown>) {
+          original.call(this).catch(() => {}); // the reload goes on
+          return Promise.reject(new Error('one request failed'));
+        });
+      }
+      server.deviceApproved = true;
+      await open(null, '/login');
+      await run(MINUTE);
+      expect([shown(), pageLoads]).toEqual(['login form', 1]);
+
+      signInHere();
+      for (let i = 0; i < 100; i += 1) await advance(10); // the next page takes a second to open
+      await run(MINUTE);
+      expect([shown(), project(), address()]).toEqual([OTHER_USER, 'Show b', '/']);
+    });
+
     it.each([
       ['e-mail', /email/i],
       ['password', /password/i],
