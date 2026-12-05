@@ -757,6 +757,57 @@ describe('AuthContext login renewal', () => {
       expect(shown()).toBe('device@example.com');
       expect(pageLoads()).toEqual([]);
     });
+
+    const SIGN_INS: Array<[string, () => Promise<void>]> = [
+      ['sign-in', () => auth.login('other@example.com', 'x')],
+      ['registration', () => auth.register({ email: 'other@example.com', password: 'x' })],
+    ];
+
+    it.each(SIGN_INS)('a %s shows the new user only after the data was loaded again', async (_name, signIn) => {
+      window.history.pushState({}, '', '/login');
+      const resetStore = jest.spyOn(ApolloClient.prototype, 'resetStore');
+      await renderWithNobody();
+      me.mockReturnValue(otherUser);
+      const release = hold('GetAuthEnabled'); // resetStore() waits for this request
+      let done: Promise<void> | undefined;
+      act(() => { done = signIn(); });
+      await advance(0);
+      expect(resetStore).toHaveBeenCalledTimes(1);
+      expect(shown()).toBe('nobody');
+
+      release();
+      await act(async () => { await done; });
+      expect(shown()).toBe('other@example.com');
+    });
+
+    it.each(SIGN_INS)('a %s from a device hides the device user while the data loads', async (_name, signIn) => {
+      window.history.pushState({}, '', '/login');
+      await renderWithDevice();
+      me.mockReturnValue(otherUser);
+      const release = hold('GetAuthEnabled');
+      let done: Promise<void> | undefined;
+      act(() => { done = signIn(); });
+      await advance(0);
+      expect(shown()).toBe('nobody');
+
+      release();
+      await act(async () => { await done; });
+      expect(shown()).toBe('other@example.com');
+      expect(screen.getByTestId('device')).toHaveTextContent('not-device');
+      expect(document.cookie).not.toContain('lacylights_device_auth');
+    });
+
+    it.each(SIGN_INS)('a %s shows the new user when loading the data again fails', async (_name, signIn) => {
+      window.history.pushState({}, '', '/login');
+      jest.spyOn(ApolloClient.prototype, 'resetStore').mockRejectedValue(new Error('one request failed'));
+      await renderWithNobody();
+      me.mockReturnValue(otherUser);
+      await act(async () => { await signIn(); });
+      await advance(MINUTE);
+
+      expect(shown()).toBe('other@example.com');
+      expect(pageLoads()).toEqual([]);
+    });
   });
 
   describe('refresh()', () => {

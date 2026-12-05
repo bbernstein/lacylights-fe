@@ -401,17 +401,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
       setIsDeviceAuth(false);
       setDeviceName(null);
       clearDeviceAuthCookie();
-      // Fetch full user profile after storing tokens
-      const { data: meData } = await fetchMe();
-      if (meData?.me) {
-        setUser(meData.me);
-      }
-      // Clear Apollo cache to refetch any queries that depend on auth
-      await apolloClient.resetStore();
+      // Show nobody until the new user's data is here
+      setUser(null);
+      const newUser = await loadUser();
+      await reloadData();
+      setUser(newUser);
     } else {
       throw new Error('Login failed');
     }
-  }, [loginMutation, fetchMe, apolloClient]);
+  }, [loginMutation, loadUser, reloadData]);
 
   /**
    * Logout current session.
@@ -484,17 +482,19 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
     if (data?.register) {
       storeTokens(data.register.accessToken, data.register.refreshToken);
-      // Fetch full user profile after storing tokens
-      const { data: meData } = await fetchMe();
-      if (meData?.me) {
-        setUser(meData.me);
-      }
-      // Clear Apollo cache to refetch any queries that depend on auth
-      await apolloClient.resetStore();
+      // Clear device auth state — we're upgrading to JWT
+      setIsDeviceAuth(false);
+      setDeviceName(null);
+      clearDeviceAuthCookie();
+      // Show nobody until the new user's data is here
+      setUser(null);
+      const newUser = await loadUser();
+      await reloadData();
+      setUser(newUser);
     } else {
       throw new Error('Registration failed');
     }
-  }, [registerMutation, fetchMe, apolloClient]);
+  }, [registerMutation, loadUser, reloadData]);
 
   /**
    * Check if user has a specific permission.
