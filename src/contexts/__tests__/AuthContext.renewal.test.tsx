@@ -746,6 +746,17 @@ describe('AuthContext login renewal', () => {
       expect(shown()).toBe('hidden');
       expect(pageLoads()).toEqual(['reload']);
     });
+
+    it.each(SIGN_OUTS)('a %s shows an approved device when loading the data again fails', async (_name, signOut) => {
+      deviceStatus.mockReturnValue(approvedDevice);
+      jest.spyOn(ApolloClient.prototype, 'resetStore').mockRejectedValue(new Error('one request failed'));
+      await renderApp();
+      await act(async () => { await signOut(); });
+      await advance(MINUTE);
+
+      expect(shown()).toBe('device@example.com');
+      expect(pageLoads()).toEqual([]);
+    });
   });
 
   describe('refresh()', () => {

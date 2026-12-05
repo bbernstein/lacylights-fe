@@ -226,6 +226,17 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, [fetchMe]);
 
   /**
+   * Empties the Apollo cache and loads the page's data again. Never rejects.
+   */
+  const reloadData = useCallback(async (): Promise<void> => {
+    try {
+      await apolloClient.resetStore();
+    } catch {
+      // A failed request must not stop the caller; each part of the page shows its own error
+    }
+  }, [apolloClient]);
+
+  /**
    * Initialize auth state on mount.
    * Checks if auth is enabled and loads current user if token exists.
    * Falls back to device auth if JWT auth fails.
@@ -417,12 +428,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setIsDeviceAuth(false);
     setDeviceName(null);
     clearDeviceAuthCookie();
-    // Clear Apollo cache
-    await apolloClient.resetStore();
+    await reloadData();
 
     // Try device auth fallback — approved devices stay authenticated
     await tryDeviceAuth();
-  }, [logoutMutation, apolloClient, tryDeviceAuth]);
+  }, [logoutMutation, reloadData, tryDeviceAuth]);
 
   /**
    * Logout all sessions for current user.
@@ -439,12 +449,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
     setIsDeviceAuth(false);
     setDeviceName(null);
     clearDeviceAuthCookie();
-    // Clear Apollo cache
-    await apolloClient.resetStore();
+    await reloadData();
 
     // Try device auth fallback — approved devices stay authenticated
     await tryDeviceAuth();
-  }, [logoutAllMutation, apolloClient, tryDeviceAuth]);
+  }, [logoutAllMutation, reloadData, tryDeviceAuth]);
 
   /**
    * Refresh the current session.
