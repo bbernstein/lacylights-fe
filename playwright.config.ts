@@ -37,7 +37,10 @@ export default defineConfig({
       : 'npm run dev',
     url: BASE_URL,
     env: { PORT },
-    reuseExistingServer: !process.env.CI,
+    // Static mode always starts its own server, so it never tests a dev
+    // server (or another app) that is already on the port. If the port is
+    // busy, Playwright stops with an error: pick another E2E_PORT.
+    reuseExistingServer: !process.env.CI && process.env.TEST_MODE !== 'static',
     timeout: 120 * 1000,
   },
 });

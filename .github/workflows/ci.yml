@@ -104,6 +104,8 @@ jobs:
     # the Eos spec answers GraphQL with a stub.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
 
     steps:
     - name: Checkout repository

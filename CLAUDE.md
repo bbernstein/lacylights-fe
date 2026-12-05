@@ -148,9 +148,12 @@ render(
 - The specs need no backend. `dynamic-routes.spec.ts` only checks URLs and
   page text. `eos-import-export.spec.ts` answers GraphQL with a `page.route`
   stub, and fails if the page sends an operation the stub does not answer
-  (add a case to the stub when a page starts sending a new one).
+  while it loads (add a case to the stub when a page starts sending a new
+  one). It closes every WebSocket the page opens, so it never reaches a
+  local backend or Stream Dock; subscriptions are not checked.
 - Run them with `npm run test:e2e:static` (builds the static export, then
-  runs Playwright in Chromium).
+  runs Playwright in Chromium). It always starts its own static server, so
+  the port must be free (stop `npm run dev` or pick another `E2E_PORT`).
 - Set `E2E_PORT` to use a port other than 3000, e.g.
   `E2E_PORT=3230 npm run test:e2e:static`. Playwright passes it to the web
   server as `PORT`.

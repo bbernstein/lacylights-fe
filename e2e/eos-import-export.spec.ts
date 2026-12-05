@@ -8,7 +8,17 @@ import { test, expect, Route } from '@playwright/test';
  * lacylights-go backend. It intercepts POSTs to /graphql, dispatches on
  * the operation name and answers every operation the page sends when it
  * loads. Any operation the stub does not know is recorded, and the test
- * fails if there is one. The full happy-path import and export — which
+ * fails if there is one (checked in afterEach, so the list is reported even
+ * when a visible check fails first). Only operations sent while the page
+ * loads are covered; one sent much later, for example by a timer, is not.
+ *
+ * Subscriptions use a WebSocket, not HTTP POSTs. The WebSocket route below
+ * closes every WebSocket the page opens (the GraphQL one, /ws in the static
+ * build or ws://localhost:4000/graphql in dev mode, and the Stream Dock one
+ * on 127.0.0.1:4100/4101). So the page never reaches a real backend or
+ * device on this machine. Subscriptions are not checked.
+ *
+ * The full happy-path import and export — which
  * would create real database state — are covered by the Jest tests in
  * src/components/import-export/__tests__/ProjectImportPanel.test.tsx and
  * src/components/import-export/__tests__/ProjectExportPanel.test.tsx.
@@ -129,10 +139,22 @@ function makeGraphQLHandler(unhandledOps: string[]): (route: Route) => Promise<v
   };
 }
 
-test('offers ETC Eos ASCII (.asc) for import and export on the Import / Export page', async ({ page }) => {
-  const unhandledOps: string[] = [];
-  await page.route('**/graphql', makeGraphQLHandler(unhandledOps));
+// Filled by the GraphQL stub; reset before each test and checked after it.
+let unhandledOps: string[] = [];
 
+test.beforeEach(async ({ page }) => {
+  unhandledOps = [];
+  await page.route('**/graphql', makeGraphQLHandler(unhandledOps));
+  // Close every WebSocket at once, so no real backend or device is reached.
+  await page.routeWebSocket(() => true, (ws) => ws.close());
+});
+
+test.afterEach(() => {
+  // Runs even when the test failed, so a missing stub case is always named.
+  expect(unhandledOps, 'GraphQL operations the e2e stub did not answer').toEqual([]);
+});
+
+test('offers ETC Eos ASCII (.asc) for import and export on the Import / Export page', async ({ page }) => {
   await page.goto('/import-export/');
   await expect(page.getByRole('heading', { level: 1, name: 'Import / Export' })).toBeVisible({ timeout: 15_000 });
 
@@ -150,7 +172,6 @@ test('offers ETC Eos ASCII (.asc) for import and export on the Import / Export p
   await expect(eosExport).toBeVisible();
   await expect(eosExport).toBeEnabled();
 
-  // Every GraphQL operation the page sent was answered by the stub.
+  // Let the requests sent while the page loaded finish, so afterEach sees them all.
   await page.waitForLoadState('networkidle');
-  expect(unhandledOps).toEqual([]);
 });
