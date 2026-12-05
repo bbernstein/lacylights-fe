@@ -62,8 +62,8 @@ test.describe('Dynamic Route Navigation', () => {
       // 1. The URL is correct
       expect(page.url()).toContain(`/looks/${lookId}/edit`);
 
-      // 2. The page loaded (no 404)
-      const bodyText = await page.textContent('body');
+      // 2. The page loaded (no 404). innerText reads only visible text, not Next.js script data.
+      const bodyText = await page.locator('body').innerText();
       expect(bodyText).not.toContain('404');
       expect(bodyText).not.toContain('Page Not Found');
     });
