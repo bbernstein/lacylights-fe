@@ -239,6 +239,15 @@ gets new tokens. Calls made at the same time share one request.
   (`leavePage` in `AuthContext`). With no login stored, it opens the login page,
   which leads back. Never swap people inside an open page: `ProjectProvider`
   creates a project when it sees a list without the active group's projects.
+- Sign-in and registration on a page (`login()`, `register()` in `AuthContext`)
+  first clear the device state and show nobody, then load the user, then empty
+  and reload the cache (`reloadData`, errors ignored), and only then show the
+  new user. If the user cannot be loaded, nobody is shown and the stored login
+  stays; the next page shows the waiting message until the server answers,
+  then loads again. Sign-out always checks for an approved device, even when
+  the reload fails.
+- `loadUser()` is the only caller of `fetchMe()`. An answer with an error is no
+  user: Apollo can still hand back an earlier answer's `data` with the error.
 - A normal renewal never loads a page. The login page never reloads. Standalone
   pages (`StandaloneLoginRenewal`) never reload: they load their data again, or
   open the login page when the login ended and no device is approved. A reload

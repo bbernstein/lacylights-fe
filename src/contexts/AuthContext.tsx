@@ -218,8 +218,9 @@ export function AuthProvider({ children }: AuthProviderProps) {
    */
   const loadUser = useCallback(async (): Promise<AuthUser | null> => {
     try {
-      const { data } = await fetchMe();
-      return data?.me ?? null;
+      const { data, error } = await fetchMe();
+      // After an error, `data` can still be the answer to an earlier request
+      return error ? null : data?.me ?? null;
     } catch {
       return null;
     }
@@ -455,6 +456,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   /**
    * Refresh the current session.
+   *
+   * Rejects when there is no refresh token, when the renewal fails, or when
+   * the renewed user cannot be loaded. In the last case the shown user and
+   * the new tokens are kept.
    */
   const refresh = useCallback(async () => {
     if (!getRefreshToken()) {
@@ -466,11 +471,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }
 
     // Fetch full user profile after storing new tokens
-    const { data: meData } = await fetchMe();
-    if (meData?.me) {
-      setUser(meData.me);
-    }
-  }, [fetchMe]);
+    const renewedUser = await loadUser();
+    if (!renewedUser) throw new Error('Could not load the user');
+    setUser(renewedUser);
+  }, [loadUser]);
 
   /**
    * Register a new account.

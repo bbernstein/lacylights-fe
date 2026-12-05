@@ -2,6 +2,7 @@ import React from 'react';
 import { act, render, screen } from '@testing-library/react';
 import { ApolloClient, ApolloLink, FetchResult, Observable } from '@apollo/client';
 import { MockedProvider } from '@apollo/client/testing';
+import { GraphQLError } from 'graphql';
 import {
   LOGIN_ENDED_EVENT,
   LOGIN_RENEWED_EVENT,
@@ -101,6 +102,10 @@ const signInPayload = {
 
 const offline = () => { throw new Error('offline'); };
 
+/** The server answers with an error instead of data. */
+class Refusal extends Error {}
+const refusedByServer = () => { throw new Refusal('internal error'); };
+
 // The server's answers. A test makes one throw to take the network down.
 const authEnabled = jest.fn<boolean, []>();
 const me = jest.fn<typeof user | null, []>();
@@ -138,7 +143,12 @@ const serverLink = new ApolloLink(
           observer.next({ data: answers[operation.operationName]() });
           observer.complete();
         } catch (error) {
-          observer.error(error);
+          if (error instanceof Refusal) {
+            observer.next({ data: null, errors: [new GraphQLError(error.message)] });
+            observer.complete();
+          } else {
+            observer.error(error);
+          }
         }
       };
       // Like HttpLink: a request whose signal is aborted fails
@@ -808,6 +818,37 @@ describe('AuthContext login renewal', () => {
       expect(shown()).toBe('other@example.com');
       expect(pageLoads()).toEqual([]);
     });
+
+    const FAILURES: Array<[string, () => never]> = [
+      ['the network is down', offline],
+      ['the server answers with an error', refusedByServer],
+    ];
+
+    describe.each(FAILURES)('when the user cannot be loaded because %s', (_failure, failure) => {
+      it.each(SIGN_INS)('a %s from a device shows nobody', async (_name, signIn) => {
+        window.history.pushState({}, '', '/login');
+        await renderWithDevice();
+        me.mockImplementation(failure);
+        await act(async () => { await signIn(); });
+        await advance(MINUTE);
+
+        expect(shown()).toBe('nobody');
+        expect(screen.getByTestId('device')).toHaveTextContent('not-device');
+        expect(tokens()).toEqual([OTHER_TOKEN, 'r9']);
+        expect(pageLoads()).toEqual([]);
+      });
+
+      it.each(SIGN_INS)('a %s over a shown user shows nobody', async (_name, signIn) => {
+        window.history.pushState({}, '', '/login');
+        await renderApp();
+        me.mockImplementation(failure);
+        await act(async () => { await signIn(); });
+        await advance(MINUTE);
+
+        expect(shown()).toBe('nobody');
+        expect(pageLoads()).toEqual([]);
+      });
+    });
   });
 
   describe('refresh()', () => {
@@ -835,6 +876,19 @@ describe('AuthContext login renewal', () => {
       localStorage.removeItem('refreshToken');
 
       await expect(auth.refresh()).rejects.toThrow('No refresh token available');
+    });
+
+    it.each<[string, () => never]>([
+      ['the network is down', offline],
+      ['the server answers with an error', refusedByServer],
+    ])('refresh() keeps the user and says so when the user cannot be loaded because %s', async (_name, failure) => {
+      await renderApp();
+      me.mockImplementation(failure);
+      await act(async () => {
+        await expect(auth.refresh()).rejects.toThrow('Could not load the user');
+      });
+      expect(tokens()).toEqual(['a2', 'r2']);
+      expect(shown()).toBe('user@example.com');
     });
   });
 });
