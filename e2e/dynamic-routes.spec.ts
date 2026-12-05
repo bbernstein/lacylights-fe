@@ -26,8 +26,12 @@ test.describe('Dynamic Route Navigation', () => {
 
       // Verify the page title or heading suggests look editor
       // (This will fail gracefully if backend is not running, which is okay for static export tests)
-      // Use more specific selector to avoid false positives
-      const heading = await page.textContent('main h1, main h2, main h3').catch(() => '');
+      // Use more specific selector to avoid false positives.
+      // The short timeout keeps this log-only lookup from waiting out the
+      // whole test timeout when no backend is running and there is no heading.
+      const heading = await page
+        .textContent('main h1, main h2, main h3', { timeout: 2000 })
+        .catch(() => '');
       console.log(`Look editor heading: ${heading}`);
     });
 
