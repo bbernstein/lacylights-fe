@@ -35,14 +35,14 @@ const MIME_TYPES = {
  * Creates a regex pattern for matching dynamic routes
  * @param {string} basePath - The base path (e.g., '/cue-lists')
  * @param {string} [suffix=''] - Optional suffix after the ID (e.g., '/edit')
- * @returns {RegExp} Regex pattern matching: /basePath/[id][suffix]
+ * @returns {RegExp} Regex pattern matching: /basePath/[id][suffix], with an optional trailing slash
  */
 function createDynamicRouteRegex(basePath, suffix = '') {
   // Escape special regex characters in basePath and suffix
   const escapedPath = basePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const escapedSuffix = suffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // Match URL-safe characters: \w (word chars: letters, digits, underscore) and hyphen
-  return new RegExp(`^${escapedPath}/([\\w\\-]+)${escapedSuffix}$`);
+  return new RegExp(`^${escapedPath}/([\\w\\-]+)${escapedSuffix}/?$`);
 }
 
 function getMimeType(filePath) {
@@ -214,13 +214,18 @@ function routeRequest(req, res) {
   res.end('404 Not Found');
 }
 
-const server = http.createServer(routeRequest);
+// Only start listening when run as a script; tests require() this file.
+if (require.main === module) {
+  const server = http.createServer(routeRequest);
 
-server.listen(PORT, () => {
-  console.log('\n🎭 LacyLights Static Export Server');
-  console.log('=====================================');
-  console.log(`Server running at http://localhost:${PORT}/`);
-  console.log(`Serving files from: ${OUT_DIR}`);
-  console.log('\nThis server mimics the nginx routing used in production.');
-  console.log('Press Ctrl+C to stop.\n');
-});
+  server.listen(PORT, () => {
+    console.log('\n🎭 LacyLights Static Export Server');
+    console.log('=====================================');
+    console.log(`Server running at http://localhost:${PORT}/`);
+    console.log(`Serving files from: ${OUT_DIR}`);
+    console.log('\nThis server mimics the nginx routing used in production.');
+    console.log('Press Ctrl+C to stop.\n');
+  });
+} else {
+  module.exports = { createDynamicRouteRegex };
+}
