@@ -37,7 +37,11 @@ import {
   REMOVE_EFFECT_FROM_CUE,
 } from "@/graphql/effects";
 import { Cue, Look } from "@/types";
-import { convertCueIndexForLocalState, calculateNextCueNumber } from "@/utils/cueListHelpers";
+import {
+  convertCueIndexForLocalState,
+  calculateNextCueNumber,
+  getDuplicateName,
+} from "@/utils/cueListHelpers";
 import { shouldIgnoreKeyboardEvent } from "@/utils/keyboardUtils";
 import BulkFadeUpdateModal from "./BulkFadeUpdateModal";
 import AddCueDialog from "./AddCueDialog";
@@ -1777,11 +1781,15 @@ export default function CueListUnifiedView({
       // Calculate new cue number that fits after the current cue
       const allCueNumbers = cueList.cues.map((c: Cue) => c.cueNumber);
       const newCueNumber = calculateNextCueNumber(cue.cueNumber, allCueNumbers);
+      const newName = getDuplicateName(
+        cue.name,
+        cueList.cues.map((c: Cue) => c.name),
+      );
       await createCue({
         variables: {
           input: {
             cueNumber: newCueNumber,
-            name: `${cue.name} (copy)`,
+            name: newName,
             cueListId: cueList.id,
             lookId: newLookId || cue.look.id,
             fadeInTime: cue.fadeInTime,

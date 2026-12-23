@@ -14,7 +14,7 @@ import {
   GO_TO_CUE,
   STOP_CUE_LIST,
 } from "../../graphql/cueLists";
-import { GET_PROJECT_LOOKS } from "../../graphql/looks";
+import { DUPLICATE_LOOK, GET_PROJECT_LOOKS } from "../../graphql/looks";
 
 // Mock drag and drop functionality
 jest.mock("@dnd-kit/core", () => ({
@@ -1159,6 +1159,51 @@ describe("CueListUnifiedView", () => {
       // Context menu should close
       await waitFor(() => {
         expect(screen.queryByTestId("context-menu")).not.toBeInTheDocument();
+      });
+    });
+
+    it("numbers the duplicated cue after the copies in the cue list", async () => {
+      const createCueMatcher = jest.fn(() => true);
+      const numberedCueList = {
+        ...mockCueList,
+        cues: [
+          { ...mockCueList.cues[0], name: "Tour (2)" },
+          { ...mockCueList.cues[1], name: "Tour (4)" },
+        ],
+      };
+      renderWithProvider([
+        {
+          request: { query: GET_CUE_LIST, variables: { id: "cuelist-1" } },
+          result: { data: { cueList: numberedCueList } },
+        },
+        ...createMocks().slice(1, 2),
+        {
+          request: { query: DUPLICATE_LOOK, variables: { id: "look-1" } },
+          result: { data: { duplicateLook: mockLooks[2] } },
+        },
+        {
+          request: { query: CREATE_CUE },
+          variableMatcher: createCueMatcher,
+          result: {
+            data: { createCue: { ...mockCueList.cues[0], id: "cue-3" } },
+          },
+        },
+      ] as any); // eslint-disable-line @typescript-eslint/no-explicit-any
+
+      await waitFor(() => {
+        expect(screen.getByDisplayValue("Test Cue List")).toBeInTheDocument();
+      });
+
+      const firstCard = document.querySelectorAll(
+        '[class*="rounded-lg"][class*="border"]',
+      )[0] as HTMLElement;
+      fireEvent.contextMenu(firstCard);
+      await userEvent.click(await screen.findByText("Duplicate Cue"));
+
+      await waitFor(() => {
+        expect(createCueMatcher).toHaveBeenCalledWith({
+          input: expect.objectContaining({ name: "Tour (5)" }),
+        });
       });
     });
 

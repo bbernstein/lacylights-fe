@@ -105,3 +105,32 @@ export const calculateNextCueNumber = (
     `Unable to calculate a unique cue number between ${currentCueNumber} and ${nextCueNumber}.`
   );
 };
+
+// Trailing " (2)", " (copy)" and " copy" suffixes left by earlier duplications
+const COPY_SUFFIX = /(\s+(\(\d{1,3}\)|\(copy\)|copy))+$/i;
+
+/**
+ * Names a duplicate "<base> (<n>)", where base is the source name without its
+ * copy suffixes and n is one more than the highest existing "<base> (n)".
+ * The first copy is (2) and gaps are not filled. lacylights-go names duplicated
+ * looks by the same rules.
+ *
+ * @param sourceName - Name of the item being duplicated
+ * @param existingNames - Names the copy is numbered against
+ * @returns The name for the copy
+ */
+export const getDuplicateName = (
+  sourceName: string,
+  existingNames: string[]
+): string => {
+  const base = sourceName.replace(COPY_SUFFIX, '') || sourceName.trim();
+
+  // The base is compared as plain text: it may contain regex characters
+  const highest = existingNames.reduce((max, name) => {
+    if (!name.startsWith(base)) return max;
+    const match = /^ \((\d{1,3})\)$/.exec(name.slice(base.length));
+    return match ? Math.max(max, Number(match[1])) : max;
+  }, 1);
+
+  return `${base} (${highest + 1})`;
+};

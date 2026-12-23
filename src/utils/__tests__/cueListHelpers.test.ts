@@ -1,4 +1,8 @@
-import { convertCueIndexForLocalState, calculateNextCueNumber } from '../cueListHelpers';
+import {
+  convertCueIndexForLocalState,
+  calculateNextCueNumber,
+  getDuplicateName,
+} from '../cueListHelpers';
 
 describe('cueListHelpers', () => {
   describe('convertCueIndexForLocalState', () => {
@@ -157,6 +161,43 @@ describe('cueListHelpers', () => {
         // Duplicate 1.5 - should give 1.6 (before 2)
         expect(calculateNextCueNumber(1.5, cues)).toBe(1.6);
       });
+    });
+  });
+
+  describe('getDuplicateName', () => {
+    it.each([
+      ['Evening p36', ['Evening p36'], 'Evening p36 (2)'],
+      [
+        'Evening p36 (2)',
+        ['Evening p36', 'Evening p36 (2)', 'Evening p36 (3)', 'Evening p36 (4)', 'Evening p36 (5)'],
+        'Evening p36 (6)',
+      ],
+      ['Evening Copy Copy', ['Evening', 'Evening Copy', 'Evening Copy Copy'], 'Evening (2)'],
+      ['Act 2', ['Act 2', 'Act 3'], 'Act 2 (2)'],
+      ['Tour (2019)', ['Tour (2019)'], 'Tour (2019) (2)'],
+    ])('duplicating %p among %p gives %p', (source, existing, expected) => {
+      expect(getDuplicateName(source, existing)).toBe(expected);
+    });
+
+    it.each([
+      // A four-digit number in parentheses is part of the name, not a copy number
+      ['Tour', ['Tour', 'Tour (2019)'], 'Tour (2)'],
+      // Comparison with the base is exact and case-sensitive
+      ['Tour', ['Tour', 'tour (5)', 'Tour  (6)', 'Tour(7)', 'Grand Tour (8)', 'Tour (9) x'], 'Tour (2)'],
+      // Regex characters in the base are literal
+      ['A+B (x)', ['A+B (x)', 'A+B (x) (2)', 'AAB x (7)'], 'A+B (x) (3)'],
+      // "Copy" alone has no preceding space, so it is not a suffix
+      ['Copy', ['Copy'], 'Copy (2)'],
+      // An empty base falls back to the trimmed source name
+      [' (2)', [' (2)'], '(2) (2)'],
+      // Gaps are not filled
+      ['X', ['X', 'X (2)', 'X (7)'], 'X (8)'],
+      // Old and mixed suffixes are all stripped, in any case
+      ['Dawn (COPY) copy (12)', ['Dawn (COPY) copy (12)'], 'Dawn (2)'],
+      // The first copy is (2), even if a lower number exists
+      ['Dawn', ['Dawn', 'Dawn (1)'], 'Dawn (2)'],
+    ])('handles %p among %p as %p', (source, existing, expected) => {
+      expect(getDuplicateName(source, existing)).toBe(expected);
     });
   });
 });
