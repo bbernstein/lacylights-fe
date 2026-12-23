@@ -189,5 +189,34 @@ describe("keyboardUtils", () => {
       // Should not throw and should return false
       expect(shouldIgnoreKeyboardEvent(event)).toBe(false);
     });
+
+    it.each(["menu", "dialog"])("should return true for a button inside role=%s", (role) => {
+      const overlay = document.createElement("div");
+      overlay.setAttribute("role", role);
+      const button = document.createElement("button");
+      overlay.appendChild(button);
+      const event = new KeyboardEvent("keydown", { key: "Enter" });
+      Object.defineProperty(event, "target", { value: button, writable: false });
+
+      expect(shouldIgnoreKeyboardEvent(event)).toBe(true);
+    });
+
+    it("should return false for a button inside another role", () => {
+      const toolbar = document.createElement("div");
+      toolbar.setAttribute("role", "toolbar");
+      const button = document.createElement("button");
+      toolbar.appendChild(button);
+      const event = new KeyboardEvent("keydown", { key: "Enter" });
+      Object.defineProperty(event, "target", { value: button, writable: false });
+
+      expect(shouldIgnoreKeyboardEvent(event)).toBe(false);
+    });
+
+    it("should return true when another handler already handled the event", () => {
+      const event = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+      event.preventDefault();
+
+      expect(shouldIgnoreKeyboardEvent(event)).toBe(true);
+    });
   });
 });
