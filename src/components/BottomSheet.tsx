@@ -135,6 +135,8 @@ export default function BottomSheet({
   const handleKeyDown = useCallback(
     (event: KeyboardEvent) => {
       if (event.key === 'Escape' && closeOnEscape) {
+        // Handled: keeps page shortcuts (Escape = stop playback) from also running.
+        event.preventDefault();
         onClose();
         return;
       }

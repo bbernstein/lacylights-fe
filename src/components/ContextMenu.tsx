@@ -249,6 +249,8 @@ export default function ContextMenu({
 
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // Handled: keeps page shortcuts (Escape = stop playback) from also running.
+        e.preventDefault();
         onDismiss();
       }
     };

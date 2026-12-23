@@ -205,6 +205,8 @@ export default function ExportMenuButton({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // Handled: keeps page shortcuts (Escape = stop playback) from also running.
+        e.preventDefault();
         close();
         triggerRef.current?.focus();
       }
