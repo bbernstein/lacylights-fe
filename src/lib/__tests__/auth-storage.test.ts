@@ -10,7 +10,7 @@ import {
   storeTokens,
 } from '../auth-storage';
 
-const NOW = new Date('2026-12-02T12:00:00Z').getTime();
+const NOW = Math.floor(Date.now() / 1000) * 1000;
 
 describe('auth-storage', () => {
   beforeEach(() => {
