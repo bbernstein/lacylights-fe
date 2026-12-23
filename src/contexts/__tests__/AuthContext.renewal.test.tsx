@@ -22,7 +22,7 @@ jest.mock('@/lib/device', () => ({
 }));
 jest.mock('@/lib/page-load', () => ({ reloadPage: jest.fn(), openPage: jest.fn() }));
 
-const NOW = new Date('2026-12-02T12:00:00Z').getTime();
+const NOW = Math.floor(Date.now() / 1000) * 1000;
 const MINUTE = 60 * 1000;
 const LOGIN_URL = '/login?redirect=%2Flooks%2F%3Fa%3D1';
 /** How often a waiting page asks the server. */
