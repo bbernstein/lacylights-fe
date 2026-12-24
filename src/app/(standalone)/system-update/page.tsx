@@ -45,6 +45,13 @@ interface UpdateResult {
 }
 
 /**
+ * The message to show for a result: only a successful platform update has one
+ * for the user. A backend's "will restart" note would contradict a later error.
+ */
+const platformMessage = (result: UpdateResult) =>
+  result.repository === PLATFORM_REPO && result.success ? result.message : undefined;
+
+/**
  * System Update page - dedicated route for version management.
  * Handles server disconnection gracefully during updates.
  */
@@ -308,9 +315,7 @@ export default function SystemUpdatePage() {
 
   // A platform message must be read, so the page then waits for the user to
   // reload. Derived during render: onReconnect can hold old update results.
-  const platformMessages = updateResults
-    .filter((r) => r.repository === PLATFORM_REPO && r.success && r.message)
-    .map((r) => r.message);
+  const platformMessages = updateResults.map(platformMessage).filter(Boolean);
   const holdReload = platformMessages.length > 0;
 
   // Check for updated query param (after refresh)
@@ -713,9 +718,9 @@ export default function SystemUpdatePage() {
                         <div className="text-sm text-gray-400">
                           {result.previousVersion} &rarr; {result.newVersion}
                         </div>
-                        {result.success && result.message && (
+                        {platformMessage(result) && (
                           <div className="mt-1 text-sm text-gray-300">
-                            {result.message}
+                            {platformMessage(result)}
                           </div>
                         )}
                         {result.error && (

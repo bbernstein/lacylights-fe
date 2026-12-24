@@ -11,9 +11,11 @@ import { reloadPage } from '@/lib/page-load';
 
 jest.mock('@/lib/page-load', () => ({ reloadPage: jest.fn(), openPage: jest.fn() }));
 
-// The server is healthy again as soon as the page starts polling.
+// The server is healthy again as soon as the page starts polling, unless a test
+// keeps it down.
+let mockServerUp = true;
 jest.mock('@/hooks/useHealthCheck', () => {
-  const checkHealth = async () => ({ isHealthy: true });
+  const checkHealth = async () => ({ isHealthy: mockServerUp });
   return { useHealthCheck: () => ({ checkHealth, lastResult: null }) };
 });
 
@@ -104,6 +106,7 @@ const FE = 1;
 describe('SystemUpdatePage update messages', () => {
   beforeEach(() => {
     jest.useFakeTimers();
+    mockServerUp = true;
     jest.mocked(reloadPage).mockClear();
   });
 
@@ -166,19 +169,31 @@ describe('SystemUpdatePage update messages', () => {
     expect(reloadPage).not.toHaveBeenCalled();
   });
 
-  it('shows messages of successful results in Last Update Results', async () => {
+  it('shows only a successful platform message in Last Update Results', async () => {
+    mockServerUp = false;
     await renderPage(
       updateAll(
         result('lacylights-rpi', NOTICE),
-        result('lacylights-fe', 'ignored for a failure', false)
+        result('lacylights-go', 'Update scheduled - service will restart automatically')
       )
     );
+    fireEvent.click(screen.getByRole('button', { name: 'Update All' }));
+    await tick(95);
+    expect(screen.getByText(/Timeout waiting for server to restart/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.getByText('Last Update Results')).toBeInTheDocument();
+    expect(screen.getByText(NOTICE)).toBeInTheDocument();
+    expect(screen.queryByText(/Update scheduled/)).not.toBeInTheDocument();
+  });
+
+  it('does not show the message of a failed platform result', async () => {
+    await renderPage(updateAll(result('lacylights-rpi', 'ignored for a failure', false)));
     fireEvent.click(screen.getByRole('button', { name: 'Update All' }));
     await tick(1);
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
     expect(screen.getByText('Last Update Results')).toBeInTheDocument();
-    expect(screen.getByText(NOTICE)).toBeInTheDocument();
     expect(screen.queryByText('ignored for a failure')).not.toBeInTheDocument();
   });
 });
