@@ -13,6 +13,7 @@ import {
 import { UpdateProgress, UpdateState } from '@/components/system-update/UpdateProgress';
 import { ReconnectCountdown } from '@/components/system-update/ReconnectCountdown';
 import { useReconnectPoller } from '@/hooks/useReconnectPoller';
+import { reloadPage } from '@/lib/page-load';
 import { isPrerelease, compareVersions, normalizeVersion } from './utils';
 
 /**
@@ -21,6 +22,8 @@ import { isPrerelease, compareVersions, normalizeVersion } from './utils';
  */
 const BACKEND_REPOS = ['lacylights-go'] as const;
 const GO_BACKEND_REPO = 'lacylights-go';
+/** Update scripts and nginx config. Its message can ask the user to act. */
+const PLATFORM_REPO = 'lacylights-rpi';
 
 /** Seconds to wait before auto-refreshing after update completes */
 const REFRESH_COUNTDOWN_SECONDS = 5;
@@ -200,7 +203,7 @@ export default function SystemUpdatePage() {
    * Manually trigger page refresh
    */
   const handleManualRefresh = useCallback(() => {
-    window.location.reload();
+    reloadPage();
   }, []);
 
   // Handle update all
@@ -303,6 +306,13 @@ export default function SystemUpdatePage() {
     [updateRepository, startPolling, startRefreshCountdown]
   );
 
+  // A platform message must be read, so the page then waits for the user to
+  // reload. Derived during render: onReconnect can hold old update results.
+  const platformMessages = updateResults
+    .filter((r) => r.repository === PLATFORM_REPO && r.success && r.message)
+    .map((r) => r.message);
+  const holdReload = platformMessages.length > 0;
+
   // Check for updated query param (after refresh)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -316,6 +326,8 @@ export default function SystemUpdatePage() {
   // Note: The condition is safe because updateState starts as 'idle', not 'complete',
   // so the reload won't trigger on initial mount even though refreshCountdown starts at 0
   useEffect(() => {
+    if (holdReload) return;
+
     if (updateState === 'complete' && refreshCountdown > 0) {
       const timer = setTimeout(() => {
         setRefreshCountdown((prev) => prev - 1);
@@ -323,9 +335,9 @@ export default function SystemUpdatePage() {
       return () => clearTimeout(timer);
     } else if (updateState === 'complete' && refreshCountdown === 0) {
       // Countdown finished, perform refresh
-      window.location.reload();
+      reloadPage();
     }
-  }, [updateState, refreshCountdown]);
+  }, [updateState, refreshCountdown, holdReload]);
 
   const repositories = versionsData?.systemVersions?.repositories || [];
   const versionManagementSupported =
@@ -442,25 +454,45 @@ export default function SystemUpdatePage() {
                 </div>
               )}
 
-              {/* Complete message with countdown */}
+              {/* Complete message, then a platform notice or the countdown */}
               {updateState === 'complete' && (
-                <div className="mt-6 text-center">
-                  <p className="text-green-400">
-                    Update completed successfully!
-                  </p>
-                  <div aria-live="polite" aria-atomic="true">
-                    {refreshCountdown > 0 ? (
-                      <p className="mt-2 text-gray-400">
-                        Refreshing page in {refreshCountdown} second{refreshCountdown !== 1 ? 's' : ''}...
+                <p className="mt-6 text-center text-green-400">
+                  Update completed successfully!
+                </p>
+              )}
+              {/* Always mounted: screen readers skip a live region that
+                  appears together with its text */}
+              <div
+                className="text-center"
+                aria-live="polite"
+                aria-atomic="true"
+                data-testid="update-announcement"
+              >
+                {updateState === 'complete' &&
+                  (holdReload ? (
+                    platformMessages.map((message, index) => (
+                      <p key={index} className="mt-2 text-yellow-400">
+                        {message}
                       </p>
-                    ) : (
-                      <p className="mt-2 text-gray-400">Refreshing page...</p>
-                    )}
-                  </div>
+                    ))
+                  ) : (
+                    <p className="mt-2 text-gray-400">
+                      {refreshCountdown > 0
+                        ? `Refreshing page in ${refreshCountdown} second${refreshCountdown !== 1 ? 's' : ''}...`
+                        : 'Refreshing page...'}
+                    </p>
+                  ))}
+              </div>
+              {updateState === 'complete' && (
+                <div className="text-center">
                   <button
                     onClick={handleManualRefresh}
                     className="mt-3 rounded bg-blue-600 px-4 py-2 text-sm text-white hover:bg-blue-700"
-                    aria-label="Refresh the page now instead of waiting for countdown"
+                    aria-label={
+                      holdReload
+                        ? 'Refresh the page now'
+                        : 'Refresh the page now instead of waiting for countdown'
+                    }
                   >
                     Refresh Now
                   </button>
@@ -681,6 +713,11 @@ export default function SystemUpdatePage() {
                         <div className="text-sm text-gray-400">
                           {result.previousVersion} &rarr; {result.newVersion}
                         </div>
+                        {result.success && result.message && (
+                          <div className="mt-1 text-sm text-gray-300">
+                            {result.message}
+                          </div>
+                        )}
                         {result.error && (
                           <div className="mt-1 text-sm text-red-400">
                             {result.error}
