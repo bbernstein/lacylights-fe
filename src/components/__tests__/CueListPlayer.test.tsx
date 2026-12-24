@@ -11,10 +11,13 @@ import {
   GO_TO_CUE,
   STOP_CUE_LIST,
   FADE_TO_BLACK,
+  CREATE_CUE,
 } from "../../graphql/cueLists";
+import { DUPLICATE_LOOK } from "../../graphql/looks";
 
 jest.mock("../../hooks/useCueListPlayback");
 jest.mock("../../utils/cueListHelpers", () => ({
+  ...jest.requireActual("../../utils/cueListHelpers"),
   convertCueIndexForLocalState: jest.fn((index) =>
     index === null || index === undefined ? -1 : index,
   ),
@@ -1798,6 +1801,51 @@ describe("CueListPlayer", () => {
       const menu = await screen.findByRole("menu");
       expect(menu.parentElement).toBe(document.body);
       expect(container.contains(menu)).toBe(false);
+    });
+
+    it("numbers the duplicated cue after the copies in the cue list", async () => {
+      const createCueMatcher = jest.fn(() => true);
+      const [first, second, third] = mockCueList.cues;
+      const numberedCueList = {
+        ...mockCueList,
+        cues: [
+          first,
+          { ...second, name: "Tour (2)" },
+          { ...third, name: "Tour (4)" },
+        ],
+      };
+
+      renderWithProvider([
+        ...createMocks({ data: { cueList: numberedCueList } }),
+        {
+          request: { query: DUPLICATE_LOOK, variables: { id: "look-2" } },
+          result: { data: { duplicateLook: { ...second.look, id: "look-4" } } },
+        },
+        {
+          request: { query: CREATE_CUE },
+          variableMatcher: createCueMatcher,
+          result: { data: { createCue: { ...second, id: "cue-4" } } },
+        },
+      ] as any); // eslint-disable-line @typescript-eslint/no-explicit-any
+
+      await waitFor(() => {
+        expect(screen.getAllByText("Tour (2)")[0]).toBeInTheDocument();
+      });
+
+      const row = screen
+        .getAllByText("Tour (2)")
+        .map((el) => el.closest('div[class*="cursor-pointer"]'))
+        .find(Boolean) as HTMLElement;
+      fireEvent.contextMenu(row, { clientX: 50, clientY: 60 });
+      await userEvent.click(
+        await screen.findByRole("menuitem", { name: "Duplicate Cue" }),
+      );
+
+      await waitFor(() => {
+        expect(createCueMatcher).toHaveBeenCalledWith({
+          input: expect.objectContaining({ name: "Tour (5)" }),
+        });
+      });
     });
   });
 });

@@ -40,7 +40,11 @@ import { useCueListDataUpdates } from "@/hooks/useCueListDataUpdates";
 import { useWebSocket } from "@/contexts/WebSocketContext";
 import { useUserMode } from "@/contexts/UserModeContext";
 import { Cue } from "@/types";
-import { convertCueIndexForLocalState, calculateNextCueNumber } from "@/utils/cueListHelpers";
+import {
+  convertCueIndexForLocalState,
+  calculateNextCueNumber,
+  getDuplicateName,
+} from "@/utils/cueListHelpers";
 import { DEFAULT_FADEOUT_TIME } from "@/constants/playback";
 import FadeProgressChart from "./FadeProgressChart";
 import { EasingType } from "@/utils/easing";
@@ -1007,11 +1011,15 @@ export default function CueListPlayer({
       // Calculate new cue number that fits after the current cue
       const allCueNumbers = cueList.cues.map((c: Cue) => c.cueNumber);
       const newCueNumber = calculateNextCueNumber(cue.cueNumber, allCueNumbers);
+      const newName = getDuplicateName(
+        cue.name,
+        cueList.cues.map((c: Cue) => c.name),
+      );
       await createCue({
         variables: {
           input: {
             cueNumber: newCueNumber,
-            name: `${cue.name} (copy)`,
+            name: newName,
             cueListId: cueList.id,
             lookId: newLookId || cue.look.id,
             fadeInTime: cue.fadeInTime,
